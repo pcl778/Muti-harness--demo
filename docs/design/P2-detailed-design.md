@@ -1,0 +1,60 @@
+# P2 原生 Harness Adapter 详细设计（迭代基线）
+
+日期：2026-12-13。状态：详细设计迭代中，A01–A03 未完全验收。
+依据：[V1 总体工程契约](../V1_ENGINEERING_CONTRACT.md)、ADR-005、P2-01/02 原型证据。
+
+## 1. 独立设计与审查
+
+本轮通过现有 WebCodex/原生接口启动两个独立、持久化的原生会话：
+- Codex：对 p2/adapter-v0 的 4335556 快照做只读协议设计，提出会话/turn 状态机、请求关联、单写者、事件恢复与验收矩阵。
+- Antigravity：对同一版本的公开代码片段做独立审查（部分代码截断，不能替代完整审查），识别两个高优先级缺陷：Sidecar 文件 ID 与业务请求 ID 脱节；8 MiB 全量 transcript 限制导致长期会话无法增量读取。另指出 metadata/完成事件未映射、并发写和接管风险。
+- 两个 native turn 已取得实际模型回复；结果在本地审查工作空间保留。公开仓库仅记录脱敏结论，不提交私有会话标识及原始日志。设计者与实现者仍须在新版本上独立复审。
+
+## 2. 模块边界
+
+Adapter 是确定性的 native protocol translation，不是第二套 Harness 或 Supervisor。公共接口服务于上层控制平面；不能以伪造原生状态掩盖不支持能力。V1 优先 Python 标准库和已存在 App Server / Sidecar，不引入 ACP/A2A 大型运行时；保留扩展能力接口。
+
+| 操作 | 语义 | 当前证据与限制 |
+| --- | --- | --- |
+| create(project,prompt,request_id) | 创建原生持久会话并提交初始输入；返回可知 session 和 receipt | Codex 两阶段创建；Antigravity 单操作，实测响应字段 response.newConversation.conversationId |
+| attach(ref) | 验证已有登记会话、原生身份与项目归属；只读附着与写入恢复须分开 | Codex thread/read、thread/resume 已原型验证；Antigravity 任意既有会话的项目归属待验证 |
+| send(ref,prompt,request_id) | 提交到同一原生会话；回执不表示完成 | 两种原生接口已验证；统一 Adapter 完整实机发送待复测 |
+| history/read_page/events_since | 返回原生消息及可追溯游标，保留来源；缺口显式上报 | Codex RPC event cursor 连接局部；Antigravity transcript byte cursor，文件变更检测；P3 负责持久保存 |
+| status | 原生状态与控制面状态分开 | Codex 线程/turn 事件；Antigravity metadata 枚举待实测，不臆造完成 |
+| reconcile(request_id) | 只读核对既有原生证据，不新发 | FileBridge 同 ID 读取结果；Codex 未决请求需结合 turn ID 和 native history；无唯一证据保持 unknown |
+| takeover/release | 停止管理派发，确认已运行任务，显式释放后恢复 | 原生客户端可能直接写入；控制面不声称能阻止人类客户端写入。真实人工接管仍需单独验收 |
+| capabilities/extension | 统一声明 verified/candidate/unsupported/unknown；原生特色可保留 | 不支持的能力不执行；第三 Adapter 的注册与独立权限测试待做 |
+
+## 3. 两个状态机
+
+会话管理状态：UNREGISTERED → OBSERVING → MANAGED_IDLE → MANAGED_BUSY → MANAGED_IDLE。出现未知结果、断连、事件缺口时进入 RECONCILING；身份不明或安全风险进入 BLOCKED。人工申请接管后进入 TAKEOVER_PENDING，禁止新增自动投递；已运行 turn 安全终止或被确认后进入 HUMAN_OWNED。显式 release、验证无活跃执行及核对历史后才能恢复 MANAGED_IDLE。关闭连接不等于删除原生会话。
+
+请求状态：INTENT → SUBMITTING → ACCEPTED → RUNNING（仅有可靠 native evidence 时）→ COMPLETED/FAILED/INTERRUPTED。明确参数错误可 REJECTED；超时、异常、断连或不确定副作用进入 UNKNOWN，核对后才可转换。结果不明不得盲重发，不能以相同 prompt 或时间接近作为唯一匹配依据。验收 PASS 由 P5 决定，不能由 adapter receipt 推断。
+
+同一会话仅允许一个受控写入者和一个未完成的受控 turn；共享 project/role 不自动授予发送权。进程内互斥只是 P2 原型；跨进程写入租约、持久 request ledger 和恢复由 P3/P4 承接。若外部客户端能绕过管理层直接发消息，必须将其视为接管/竞争风险，不能承诺 OS 层独占。
+
+## 4. Request identity 与事件
+
+统一 request_id 为 32 位小写 hex，预先生成。Antigravity FileBridge 使用该 ID 作为 native bridge 文件名；原子写入 hash 意图后仅首次发布，重复相同请求只读已有 receipt，不重发，内容冲突拒绝。崩溃发生在 intent 与 publish 之间时保持未知，等待核对；不能宣称 exactly-once。Codex App Server JSON-RPC id 为连接局部；上层 request_id 与 threadId/turnId 映射应记录，未获 turnId 时须冻结并核对，不假定原生支持幂等键。
+
+Codex：常驻 reader 负责响应、通知和服务器请求分发；不自动批准；有界事件缓存与游标，溢出/断开明确 gap；重连后 thread/read 核对，旧连接游标不可复用。现阶段事件缓存只按条数限制，字节限额、连接 epoch、重连退避及自动恢复未完整实现。
+
+Antigravity：增量读取 JSONL 完整行，游标包含会话、设备/inode、字节偏移、前缀锚点；半行不前进，文件轮换/截断或锚点变化明确 gap。单记录超出读取边界时显式报告，不能跳过。完整历史兼容接口仍有内存上限，长会话使用分页。DONE 的 PLANNER_RESPONSE 仅能证明记录完成，不能一概等同整个 Agent turn 完成；须验证 hooks/metadata 与原生 turn 关联。
+
+## 5. 测试矩阵与实施顺序
+
+| 子任务 | 验收条件 | 当前状态 |
+| --- | --- | --- |
+| P2-03 设计审查 | 原生双 Harness 独立反馈、风险排序、详细设计文档 | 初步完成，需针对新代码复审 |
+| P2-04 事件传输 | 空闲消费、事件溢出显式 gap、无自动审批、超时后需核对 | 已实现并通过首轮模拟回归；字节界限与实机持续事件待验 |
+| P2-05 请求/增量读取 | 稳定 ID、迟到回执、冲突拒绝、长日志及半行/轮换 | 实现中，测试与实机证据随后更新 |
+| P2-06 真实双端 Adapter | 真实 create/send/history、同会话续发、可追溯回执、明确原生状态 | 待验 |
+| P2-07 受控写入/接管 | 同会话并发拒绝、unknown 冻结、接管停止投递、显式 release | 待实现和实机验证 |
+| P2-08 扩展与故障验收 | 第三模拟 Adapter 无须改核心；权限、未知能力、断连、重复、缺口测试 | 待实现 |
+| P2-09 独立复审与收口 | 全部强制 A01–A03 验收、回归、证据归档，才合并 main | 未通过 |
+
+建议测试规模：每种真实 Adapter 3 个隔离会话、每会话至少两轮（来自 Codex 设计建议，尚非已批准数值阈值）；先最小双端实验，按结果冻结正式规模。安全及正确性场景均要求全部通过，不以成功率掩盖错投或越权。原生客户端人工接管必须有真实证据，不以模拟代替。
+
+## 6. 下一动作与停止条件
+
+先完成 P2-05 回归与 P2-06 真机收发，再完成 P2-07/08。模型/服务不可用、原生能力无法验证、权限越界或数据安全风险才是阻塞；局部失败优先在原目标、预算内调整。严禁修改现有 WebCodex/WP 项目和现有原生工作会话，不通过 GUI 模拟完成通信。仅开发分支，不降低冻结的 V1 验收契约。
