@@ -1,6 +1,7 @@
 """Reuse the local native Sidecar; never write native conversation logs."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -11,6 +12,24 @@ import uuid
 
 from .adapter import (Creation, Message, Outcome, Receipt, RpcRejected,
                       ScopedAdapter, SessionRef, _prompt, _receipt, _request_id)
+
+
+class TranscriptGap(RuntimeError):
+    """A cursor can no longer be safely resumed; reconcile explicitly."""
+
+
+@dataclass(frozen=True)
+class TranscriptCursor:
+    session: SessionRef
+    device: int
+    inode: int
+    offset: int
+    anchor: str
+
+
+def _anchor(f, offset: int) -> str:
+    f.seek(max(0, offset - 128))
+    return hashlib.sha256(f.read(min(128, offset))).hexdigest()
 
 
 class FileBridge:
@@ -130,34 +149,74 @@ class AntigravityAdapter(ScopedAdapter):
             "conversation_id": session.native_id, "prompt": prompt,
             "request_id": rid}), lambda _: None, rid)
 
-    def history(self, session: SessionRef) -> Tuple[Message, ...]:
+    def _transcript(self, session: SessionRef) -> Path:
         self._check(session)
         path = (self.brain / session.native_id / ".system_generated" /
                 "logs" / "transcript.jsonl").resolve(strict=True)
         if self.brain not in path.parents or not path.is_file():
             raise PermissionError("transcript outside scoped root")
-        # v0 full read; incremental cursor/rotation handled in P3.
+        return path
+
+    def read_page(self, session: SessionRef, cursor=None, max_bytes: int = 1024 * 1024):
+        """Read complete JSONL records, with an identity/offset/anchor fence.
+
+        Cursor persistence belongs to P3. Never silently restart on rotation.
+        """
+        if not 1024 <= max_bytes <= 8 * 1024 * 1024:
+            raise ValueError("invalid page bound")
+        path = self._transcript(session)
         with path.open("rb") as f:
-            data = f.read(8 * 1024 * 1024 + 1)
-        if len(data) > 8 * 1024 * 1024:
-            raise RuntimeError("transcript exceeds v0 read bound")
-        lines = data.splitlines(keepends=True)
+            st = os.fstat(f.fileno())
+            offset = 0
+            if cursor is not None:
+                if cursor.session != session or (cursor.device, cursor.inode) != (st.st_dev, st.st_ino):
+                    raise TranscriptGap("transcript identity changed")
+                offset = cursor.offset
+                if offset < 0 or offset > st.st_size or _anchor(f, offset) != cursor.anchor:
+                    raise TranscriptGap("transcript truncated or changed")
+            f.seek(offset)
+            messages = []
+            pos = offset
+            while pos-offset < max_bytes:
+                remaining = max_bytes - (pos-offset)
+                line = f.readline(remaining+1)
+                if not line:
+                    break
+                if len(line) > remaining:
+                    if pos == offset:
+                        raise TranscriptGap("single record exceeds page bound")
+                    break
+                if not line.endswith(b"\n"):
+                    # A writer may still be appending a partial JSON record.
+                    break
+                if line.strip():
+                    row = json.loads(line)
+                    role = {"USER_INPUT": "user", "PLANNER_RESPONSE": "assistant"}.get(row.get("type"))
+                    content = row.get("content")
+                    if role and isinstance(content, str):
+                        messages.append(Message(role, content,
+                            str(row.get("step_index", pos)), str(row.get("status", "unknown"))))
+                pos += len(line)
+            anchor = _anchor(f, pos)
+            now = os.fstat(f.fileno())
+            current = path.stat()
+            if now.st_size < pos or (current.st_dev, current.st_ino) != (st.st_dev, st.st_ino):
+                raise TranscriptGap("transcript changed during read")
+            return TranscriptCursor(session, st.st_dev, st.st_ino, pos, anchor), tuple(messages)
+
+    def history(self, session: SessionRef) -> Tuple[Message, ...]:
+        # Compatibility helper with explicit memory bound; long sessions use read_page().
+        cursor = None
         messages = []
-        for idx, line in enumerate(lines):
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except ValueError:
-                if idx == len(lines) - 1 and not line.endswith(b"\n"):
-                    break  # possible concurrent partial append; read again later
-                raise
-            role = {"USER_INPUT": "user", "PLANNER_RESPONSE": "assistant"}.get(row.get("type"))
-            content = row.get("content")
-            if role and isinstance(content, str):
-                messages.append(Message(role, content,
-                    str(row.get("step_index", idx)), str(row.get("status", "unknown"))))
-        return tuple(messages)
+        for _ in range(64):
+            next_cursor, batch = self.read_page(session, cursor)
+            messages.extend(batch)
+            if next_cursor.offset == (cursor.offset if cursor else 0):
+                return tuple(messages)
+            cursor = next_cursor
+            if cursor.offset > 8 * 1024 * 1024:
+                raise RuntimeError("history exceeds compatibility bound; use read_page")
+        raise RuntimeError("history page bound reached; use read_page")
 
     def status(self, session: SessionRef) -> str:
         self._check(session)
