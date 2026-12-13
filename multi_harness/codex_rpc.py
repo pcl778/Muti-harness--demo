@@ -6,28 +6,40 @@ No automatic approval, retry, or durable exactly-once delivery.
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import dataclass
 import json
 import subprocess
 import threading
 import time
 from typing import Sequence
+from uuid import uuid4
 
 from .adapter import RpcRejected
 
 
 class EventGap(RuntimeError):
-    """Some events are no longer in the connection-local buffer."""
+    """Event continuity is unknown; reconcile against native history."""
+
+
+@dataclass(frozen=True)
+class EventCursor:
+    epoch: str
+    seq: int
 
 
 class StdioRpc:
     def __init__(self, command: Sequence[str], cwd: str, timeout: float = 15.0,
-                 event_capacity: int = 512):
-        if timeout <= 0 or event_capacity <= 0:
-            raise ValueError("positive timeout and capacity required")
+                 event_capacity: int = 512, *, event_byte_capacity: int = 4 << 20,
+                 max_frame_bytes: int = 16 << 20):
+        limits = (event_capacity, event_byte_capacity, max_frame_bytes)
+        if timeout <= 0 or any(type(n) is not int or n <= 0 for n in limits):
+            raise ValueError("positive timeout and positive integer limits required")
         self.timeout = timeout
+        self._epoch = uuid4().hex
+        self._max_frame_bytes = max_frame_bytes
         self._proc = subprocess.Popen(list(command), cwd=cwd,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, encoding="utf-8", bufsize=1)
+            stderr=subprocess.DEVNULL)
         self._closed = False
         self._bad = False
         self._condition = threading.Condition()
@@ -37,7 +49,11 @@ class StdioRpc:
         self._pending = None
         self._response = None
         self._event_seq = 0
-        self._events = deque(maxlen=event_capacity)
+        self._event_capacity = event_capacity
+        self._event_byte_capacity = event_byte_capacity
+        self._event_bytes = 0
+        self._events = deque()
+        self._gap_reason = "event stream closed"
         self._reader = threading.Thread(target=self._read, daemon=True)
         self._reader.start()
         try:
@@ -55,8 +71,14 @@ class StdioRpc:
 
     def _read(self):
         try:
-            for line in self._proc.stdout:
-                value = json.loads(line)
+            while True:
+                line = self._proc.stdout.readline(self._max_frame_bytes + 1)
+                if not line:
+                    break
+                if len(line) > self._max_frame_bytes or not line.endswith(b"\n"):
+                    self._gap_reason = "oversized or incomplete RPC frame"
+                    break
+                value = json.loads(line.decode("utf-8"))
                 if not isinstance(value, dict):
                     raise ValueError("non-object RPC message")
                 if "method" in value and "id" in value:
@@ -67,10 +89,15 @@ class StdioRpc:
                     with self._condition:
                         if "method" in value:
                             self._event_seq += 1
-                            self._events.append((self._event_seq, value))
+                            self._events.append((self._event_seq, line))
+                            self._event_bytes += len(line)
+                            while (len(self._events) > self._event_capacity or
+                                   self._event_bytes > self._event_byte_capacity):
+                                self._event_bytes -= len(self._events.popleft()[1])
                         elif value.get("id") == self._pending and self._pending is not None:
                             self._response = value
                         self._condition.notify_all()
+                del line, value
         except (ValueError, OSError, RuntimeError):
             pass
         finally:
@@ -81,17 +108,34 @@ class StdioRpc:
             with self._condition:
                 if self._closed or self._bad:
                     raise RuntimeError("transport unavailable; reconcile before retry")
-            self._proc.stdin.write(json.dumps(value, ensure_ascii=False) + "\n")
+            self._proc.stdin.write((json.dumps(value, ensure_ascii=False) + "\n").encode("utf-8"))
             self._proc.stdin.flush()
 
     @property
     def events(self):
+        """Snapshot of retained events only. Use events_since to detect gaps."""
         with self._condition:
-            return tuple(v for _, v in self._events)
+            snapshot = tuple(self._events)
+        return tuple(json.loads(line) for _, line in snapshot)
 
-    def events_since(self, cursor: int, wait: float = 0.0):
-        """Return (new cursor, [(seq,event)...]); never silently hide overflow."""
-        if cursor < 0 or wait < 0:
+    @property
+    def epoch(self):
+        return self._epoch
+
+    @property
+    def event_cursor(self) -> EventCursor:
+        """Current tail. Use EventCursor(rpc.epoch, 0) to read from the start."""
+        with self._condition:
+            return EventCursor(self._epoch, self._event_seq)
+
+    def events_since(self, cursor: int | EventCursor, wait: float = 0.0):
+        """Return a matching cursor type and records. Legacy ints are current-connection only."""
+        typed = isinstance(cursor, EventCursor)
+        if typed:
+            if cursor.epoch != self._epoch:
+                raise EventGap("connection epoch changed; reconcile native history")
+            cursor = cursor.seq
+        if type(cursor) is not int or cursor < 0 or wait < 0:
             raise ValueError("invalid cursor or wait")
         with self._condition:
             if cursor > self._event_seq:
@@ -102,12 +146,14 @@ class StdioRpc:
                 if remaining <= 0:
                     break
                 self._condition.wait(remaining)
-            if self._events and cursor < self._events[0][0] - 1:
+            if cursor < self._event_seq - len(self._events):
                 raise EventGap("event history evicted; reconcile native history")
-            records = tuple((seq, event) for seq, event in self._events if seq > cursor)
-            if not records and (self._bad or self._closed):
-                raise RuntimeError("event stream closed; reconcile native history")
-            return self._event_seq, records
+            snapshot = tuple(item for item in self._events if item[0] > cursor)
+            if not snapshot and (self._bad or self._closed):
+                raise EventGap(f"{self._gap_reason}; reconcile native history")
+            tail = self._event_seq
+        records = tuple((seq, json.loads(line)) for seq, line in snapshot)
+        return (EventCursor(self._epoch, tail) if typed else tail), records
 
     def __call__(self, method: str, params: dict) -> dict:
         with self._call_lock:
