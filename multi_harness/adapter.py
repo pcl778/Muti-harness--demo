@@ -150,11 +150,18 @@ class CodexAdapter(ScopedAdapter):
         except Exception as exc:
             return Creation(None, Receipt(rid, Outcome.UNKNOWN, reason=type(exc).__name__))
         # Native thread creation and first turn are separate operations.
-        return Creation(ref, self.send(ref, prompt, request_id=rid))
+        try:
+            return Creation(ref, self.send(ref, prompt, request_id=rid))
+        except Exception as exc:
+            return Creation(ref, Receipt(rid, Outcome.UNKNOWN, reason=type(exc).__name__))
 
     def send(self, session: SessionRef, prompt: str, *, request_id: Optional[str] = None) -> Receipt:
         self._check(session)
         _prompt(prompt)
+        if self.native_project_id is not None:
+            # Revalidate the current native project before a side effect.
+            # This is a read-only fence, not a native transactional lease.
+            self._thread(session, False)
         return _receipt(
             lambda: self.rpc("turn/start", {"threadId": session.native_id,
                 "input": [{"type": "text", "text": prompt}]}),
