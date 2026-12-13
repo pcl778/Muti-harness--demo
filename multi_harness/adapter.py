@@ -1,0 +1,167 @@
+"""P2 v0: common session contract; no scheduling or persistent dedup yet."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any, Callable, Mapping, Optional, Protocol, Tuple
+import uuid
+
+
+class Outcome(str, Enum):
+    ACCEPTED = "accepted"  # Native submission receipt; NOT completion.
+    REJECTED = "rejected"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class SessionRef:
+    harness: str
+    runner: str
+    project: str
+    native_id: str
+
+
+@dataclass(frozen=True)
+class Receipt:
+    request_id: str
+    outcome: Outcome
+    native_turn_id: Optional[str] = None
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class Creation:
+    session: Optional[SessionRef]
+    receipt: Receipt
+
+
+@dataclass(frozen=True)
+class Message:
+    role: str
+    text: str
+    native_id: str
+    status: str
+
+
+class Unsupported(RuntimeError):
+    pass
+
+
+class RpcRejected(RuntimeError):
+    """Explicit native validation rejection, not a transport timeout."""
+
+
+class Adapter(Protocol):
+    def create(self, project: str, prompt: str, *, title: str = "") -> Creation: ...
+    def send(self, session: SessionRef, prompt: str) -> Receipt: ...
+    def history(self, session: SessionRef) -> Tuple[Message, ...]: ...
+    def status(self, session: SessionRef) -> str: ...
+    def capabilities(self) -> Mapping[str, str]: ...
+
+
+class ScopedAdapter:
+    """Registration boundary, not an OS sandbox; persistent policy belongs to P3/P4."""
+
+    harness = ""
+
+    def __init__(self, runner: str, project: str):
+        if not runner or not project:
+            raise ValueError("runner and project required")
+        self.runner, self.project = runner, project
+        self._registered = set()
+
+    def register(self, native_id: str) -> SessionRef:
+        """Trusted control-plane use only; caller verifies native ownership."""
+        canonical = str(uuid.UUID(native_id))
+        ref = SessionRef(self.harness, self.runner, self.project, canonical)
+        self._registered.add(ref)
+        return ref
+
+    def _check(self, ref: SessionRef) -> None:
+        if ref not in self._registered:
+            raise PermissionError("session not registered in adapter scope")
+
+    def _check_create(self, project: str, prompt: str) -> None:
+        if project != self.project:
+            raise PermissionError("project outside adapter scope")
+        _prompt(prompt)
+
+    def capabilities(self) -> Mapping[str, str]:
+        return {"create": "candidate", "send": "candidate", "history": "candidate",
+                "status": "candidate", "cancel": "unknown",
+                "model_control": "unknown", "human_takeover": "unknown"}
+
+    def extension(self, name: str, **kwargs: Any) -> Any:
+        raise Unsupported(name)
+
+
+def _prompt(text: str) -> None:
+    if not isinstance(text, str) or not 1 <= len(text) <= 10000:
+        raise ValueError("prompt length must be 1..10000 characters")
+
+
+def _receipt(call: Callable[[], Any], extract: Callable[[Any], Optional[str]]) -> Receipt:
+    rid = uuid.uuid4().hex
+    try:
+        value = call()
+        turn_id = extract(value)
+        return Receipt(rid, Outcome.ACCEPTED, turn_id)
+    except RpcRejected:
+        return Receipt(rid, Outcome.REJECTED, reason="explicit native rejection")
+    except Exception as exc:
+        # Never replay a possibly accepted native request.
+        return Receipt(rid, Outcome.UNKNOWN, reason=type(exc).__name__)
+
+
+class CodexAdapter(ScopedAdapter):
+    harness = "codex"
+
+    def __init__(self, runner: str, project: str, cwd: str,
+                 rpc: Callable[[str, dict], dict]):
+        super().__init__(runner, project)
+        self.cwd, self.rpc = cwd, rpc
+
+    def create(self, project: str, prompt: str, *, title: str = "") -> Creation:
+        self._check_create(project, prompt)
+        rid = uuid.uuid4().hex
+        try:
+            result = self.rpc("thread/start", {"cwd": self.cwd,
+                "sandbox": "read-only", "approvalPolicy": "never", "ephemeral": False})
+            ref = self.register(result["thread"]["id"])
+        except RpcRejected:
+            return Creation(None, Receipt(rid, Outcome.REJECTED))
+        except Exception as exc:
+            return Creation(None, Receipt(rid, Outcome.UNKNOWN, reason=type(exc).__name__))
+        # Native thread creation and first turn are separate operations.
+        return Creation(ref, self.send(ref, prompt))
+
+    def send(self, session: SessionRef, prompt: str) -> Receipt:
+        self._check(session)
+        _prompt(prompt)
+        return _receipt(
+            lambda: self.rpc("turn/start", {"threadId": session.native_id,
+                "input": [{"type": "text", "text": prompt}]}),
+            lambda v: v["turn"]["id"])
+
+    def _thread(self, session: SessionRef, turns: bool) -> dict:
+        self._check(session)
+        result = self.rpc("thread/read", {"threadId": session.native_id,
+                                         "includeTurns": turns})["thread"]
+        if result["id"] != session.native_id:
+            raise RuntimeError("native session identity mismatch")
+        return result
+
+    def history(self, session: SessionRef) -> Tuple[Message, ...]:
+        messages = []
+        for turn in self._thread(session, True).get("turns", []):
+            for item in turn.get("items", []):
+                if item.get("type") == "agentMessage":
+                    messages.append(Message("assistant", item["text"], item["id"], turn["status"]))
+                elif item.get("type") == "userMessage":
+                    text = "\n".join(c["text"] for c in item.get("content", [])
+                                     if c.get("type") == "text")
+                    messages.append(Message("user", text, item["id"], turn["status"]))
+        return tuple(messages)
+
+    def status(self, session: SessionRef) -> str:
+        return self._thread(session, False).get("status", {}).get("type", "unknown")
