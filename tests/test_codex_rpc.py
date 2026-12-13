@@ -132,7 +132,7 @@ class RpcTests(unittest.TestCase):
                     time.sleep(.01)
                 self.assertEqual(rpc.events[-1]["method"],"approval/rejected")
                 with self.assertRaises(EventGap):
-                    rpc.events_since(0)
+                    rpc.events_since(EventCursor(rpc.epoch,0))
 
     def test_null_id_notification_and_malformed_error(self):
         with StdioRpc([sys.executable,"-u","-c",SERVER],".") as rpc:
