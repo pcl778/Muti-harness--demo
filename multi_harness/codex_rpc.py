@@ -39,11 +39,13 @@ class StdioRpc:
     def __init__(self, command: Sequence[str], cwd: str, timeout: float = 15.0,
                  event_capacity: int = 512, *, event_byte_capacity: int = 4 << 20,
                  max_frame_bytes: int = 16 << 20, outbound_capacity: int = 64,
-                 outbound_byte_capacity: int = 16 << 20):
+                 outbound_byte_capacity: int = 16 << 20, experimental_api: bool = False):
         limits = (event_capacity, event_byte_capacity, max_frame_bytes,
                   outbound_capacity, outbound_byte_capacity)
         if not _finite(timeout, True) or any(type(n) is not int or n <= 0 for n in limits):
             raise ValueError("finite positive timeout and integer limits required")
+        if type(experimental_api) is not bool:
+            raise ValueError("experimental_api must be bool")
         if os.name != "posix":
             raise RuntimeError("nonblocking pipe transport is currently POSIX only")
         self.timeout = timeout
@@ -79,8 +81,11 @@ class StdioRpc:
             self._reader = threading.Thread(target=self._read_loop, daemon=True)
             self._writer.start()
             self._reader.start()
-            self("initialize", {"clientInfo": {"name": "multi_harness_v0",
-                "title": "Multi Harness V0", "version": "0.1.0"}})
+            init = {"clientInfo": {"name": "multi_harness_v0",
+                "title": "Multi Harness V0", "version": "0.1.0"}}
+            if experimental_api:
+                init["capabilities"] = {"experimentalApi": True}
+            self("initialize", init)
             self._enqueue({"method": "initialized"})
         except BaseException:
             self.close()
