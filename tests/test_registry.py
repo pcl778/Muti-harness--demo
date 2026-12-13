@@ -1,7 +1,7 @@
 import unittest
 import uuid
 
-from multi_harness.adapter import SessionRef, Unsupported
+from multi_harness.adapter import CodexAdapter, SessionRef, Unsupported
 from multi_harness.registry import AdapterRegistry, ExtensionBudget, Scope
 
 
@@ -65,6 +65,28 @@ class RegistryTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.invoke()
         self.assertEqual(len(self.adapter.calls),1)
+
+    def test_real_adapter_capability_probe_and_policy(self):
+        calls=[]
+        cid=str(uuid.uuid4())
+        def rpc(method,params):
+            calls.append(method)
+            return {"thread":{"id":cid,"model":"test-model",
+                              "modelProvider":"test-provider","reasoningEffort":"low"}}
+        a=CodexAdapter("r","p","/test",rpc)
+        s=a.register(cid)
+        registry=AdapterRegistry()
+        registry.install(Scope.of(s),a)
+        registry.bind(s)
+        budget=ExtensionBudget(1)
+        args={"allowed":frozenset({"codex.model_config"}),"budget":budget,"arguments":{}}
+        with self.assertRaises(Unsupported):
+            registry.invoke_extension(s,"codex.model_config",**args)
+        self.assertEqual(calls,[])
+        a.verify_extension("codex.model_config",s)
+        self.assertEqual(registry.invoke_extension(s,"codex.model_config",**args)["reasoning_effort"],"low")
+        self.assertEqual(calls,["thread/read","thread/read"])
+        self.assertEqual(budget.remaining,0)
 
 
 if __name__=="__main__":
