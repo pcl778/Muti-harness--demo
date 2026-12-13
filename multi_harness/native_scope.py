@@ -39,6 +39,8 @@ def attach_codex(adapter: CodexAdapter, native_id: str) -> SessionRef:
     thread=adapter.rpc("thread/read",{"threadId":cid,"includeTurns":False})["thread"]
     if thread.get("id")!=cid or thread.get("ephemeral") is not False:
         raise PermissionError("native thread identity or persistence not verified")
+    if adapter.native_project_id is not None and thread.get("projectId") != adapter.native_project_id:
+        raise PermissionError("native project mismatch")
     if _workspace(thread.get("cwd",""))!=_workspace(adapter.cwd):
         raise PermissionError("native thread workspace mismatch")
     return adapter.register(cid)
