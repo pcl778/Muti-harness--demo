@@ -128,6 +128,7 @@ class CodexAdapter(ScopedAdapter):
                  rpc: Callable[[str, dict], dict]):
         super().__init__(runner, project)
         self.cwd, self.rpc = cwd, rpc
+        self._verified_extensions = set()
 
     def create(self, project: str, prompt: str, *, title: str = "", request_id: Optional[str] = None) -> Creation:
         self._check_create(project, prompt)
@@ -173,3 +174,36 @@ class CodexAdapter(ScopedAdapter):
 
     def status(self, session: SessionRef) -> str:
         return self._thread(session, False).get("status", {}).get("type", "unknown")
+
+    def capabilities(self) -> Mapping[str, str]:
+        base = dict(super().capabilities())
+        base["codex.model_config"] = ("verified" if "codex.model_config" in
+                                      self._verified_extensions else "candidate")
+        return base
+
+    def _model_config(self, session: SessionRef) -> dict:
+        thread = self._thread(session, False)
+        model = thread.get("model")
+        provider = thread.get("modelProvider")
+        effort = thread.get("reasoningEffort")
+        if not isinstance(model, str) or not model or not isinstance(provider, str) or not provider:
+            raise Unsupported("native model configuration not available")
+        if effort is not None and not isinstance(effort, str):
+            raise Unsupported("native reasoning effort shape unverified")
+        # These are reported configuration fields, not proof of actual billed
+        # model or inference effort.
+        return {"model": model, "model_provider": provider, "reasoning_effort": effort}
+
+    def verify_extension(self, name: str, session: SessionRef) -> None:
+        """Trusted, read-only runtime capability probe for this adapter instance."""
+        if name != "codex.model_config":
+            raise Unsupported(name)
+        self._model_config(session)
+        self._verified_extensions.add(name)
+
+    def extension(self, name: str, **kwargs: Any) -> Any:
+        if name not in self._verified_extensions or name != "codex.model_config":
+            raise Unsupported(name)
+        if set(kwargs) != {"session"}:
+            raise ValueError("model_config expects only a bound session")
+        return self._model_config(kwargs["session"])
