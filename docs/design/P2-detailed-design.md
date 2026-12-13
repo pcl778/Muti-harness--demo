@@ -62,3 +62,14 @@ P2-05 回归通过，P2-06 部分通过。优先验证 Antigravity Stop Hook 真
 ## 7. 自举协作检查点
 
 开发约定见 [AGENTS.md](../../AGENTS.md)。本轮 Codex 在独立工作副本完成事件代码，Antigravity 对其代码及 Hook 隔离方案独立审查，网页总控通过 WebCodex 中继产物及审查意见、修正局部问题并独立验证。此为实机中继协作，不是 P3 的 MCP 直接消息总线。已准备专用 Antigravity Hook 测试目录、候选终止证据关联器及 scope 验证；未绑定到原生 App 专用项目，因此不宣称 Stop Hook 已真机通过。最新检查点见 [P2-04 自举协作报告](../research/P2-04-self-bootstrap-results.md)。
+
+
+## 8. 原生客户端可见性、项目归属与长任务
+
+用户已实际重启 Codex Desktop 并确认此前 WebCodex/App Server 创建的会话可见。该证据证明会话被原生客户端发现，不证明实时刷新或用户输入后后台同一会话接续已通过。此前独立 App Server 创建的测试线程有原生持久化记录及 SQLite 状态，但 project_id 为空、session_index.jsonl 未登记。不能将其直接解释为唯一故障根因。
+
+本机 0.177.4 生成的 experimental schema 支持 project/create、project/read、thread/start(projectId)、thread/list(projectId) 与 thread/goal/set/get。普通初始化的项目创建未确认成功；先核对不存在同名测试项目，再明确 opt-in experimentalApi 并创建新专用项目及线程，重连后项目、线程归属与列表一致。Adapter 新增显式 native_project_id 与 experimental_api 配置，创建、读取、受控发送前和可信 attach 检查项目身份。项目检查不是原生原子写锁，仍存在外部重分配竞态；未直接改写原生数据库、未伪装客户端 originator。代码快照 1102917 的 44 项回归全部通过；真实项目归属及错误项目拒绝 PASS。新项目在 UI 中的实时可见性尚待实机确认。
+
+原生 Goal 试验：在新专用项目会话中设置有界 P3 独立原型任务，tokenBudget=16000；Goal 自动启动执行并返回 budgetLimited；重连读取 tokensUsed=25160，turn interrupted，无代码产物。证明原生 Goal 是可以复用的持续执行候选，也证明该预算不能被当作严格硬上限，不能用它替代 P4 外部资源门禁。未自动增加原任务预算或重发。官方参考：https://developers.openai.com/cookbook/examples/codex/using_goals_in_codex 。
+
+P2 仍需完成 Antigravity 可证明的终止事件及同会话受控续发、双端原生人工接管与实时同步验证、最终独立审查及 A01–A03 硬门禁。可并行开展 P3 独立原型，不能将其合并或宣称正式集成已完成。
