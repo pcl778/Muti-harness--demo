@@ -32,3 +32,10 @@ P3-02：可信消息入口与稳定 request_id 关联，真实 MCP 工具身份�
 P3-03：共享记忆、文件所有权/工作树、结构化状态；故障注入与恢复。
 P3-04：仅在 P2 原生终止/接管门禁满足后，将真实 Adapter 接入独立 P3 调度实验；真实双 Harness 自主消息收发与恢复，最终 A04–A06。
 当前无自动跨 Harness 投递、无外部监听、无真正跨系统幂等或硬性模型预算，禁止提前宣称 P3 完成。
+
+
+## Worker 工具入口（062b12b）
+
+新增协议无关的 WorkerMailbox：可信宿主固定 principal 与可联系的成员，提供 list_workers/send_message/get_message；模型不能在工具参数中声明发送方或项目。未确认的入站消息不返回给收件人；工具回执不暴露 claim_id、内部 seq 等管理数据；admin/recovery 不进入 worker 工具列表。真实认证、额度与 OS 隔离仍由可信运行时实现。
+
+固定代码快照 062b12bb7b72bcb7c7de4102ff2f48ff030974f6：Mac 55/55 PASS（43 项 P2 基线、11 项持久消息测试、1 项 worker 边界测试），1.791 秒。未接入真实 MCP。Mac Runner 当前可用 python3=3.9.6，未安装 mcp，PATH 与 Homebrew 常见目录中未找到 uv/Python 3.11–3.13。官方 MCP Python SDK 需要 Python>=3.10（https://pypi.org/project/mcp/），v2 当前稳定但须验证各 Harness 协议兼容。暂不自造 MCP 协议、不改系统 Python；下一步在专用隔离运行环境使用官方 SDK，选择并锁定验证版本。上述环境检查不证明机器上绝无其他 Python 安装。
