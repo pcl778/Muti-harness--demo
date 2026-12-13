@@ -3,7 +3,7 @@ from pathlib import Path
 import unittest
 import uuid
 
-from multi_harness.adapter import CodexAdapter, SessionRef
+from multi_harness.adapter import CodexAdapter, SessionRef, Outcome
 from multi_harness.antigravity import AntigravityAdapter
 from multi_harness.native_scope import attach_codex, attach_antigravity
 
@@ -49,6 +49,30 @@ class NativeScopeTests(unittest.TestCase):
                 attach_antigravity(a,cid,project_id="native-project",workspaces=[scope])
             md["workspaceUris"]=[scope.as_uri()]
             self.assertEqual(attach_antigravity(a,cid,project_id="native-project",workspaces=[scope]).native_id,cid)
+
+    def test_codex_project_binding_and_mismatch(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d);cid=str(uuid.uuid4());calls=[]
+            native={"id":cid,"cwd":str(p),"ephemeral":False,"projectId":"native-project"}
+            def rpc(method,params):
+                calls.append((method,params))
+                if method=="thread/start" or method=="thread/read":
+                    return {"thread":native}
+                if method=="turn/start":return {"turn":{"id":"turn"}}
+                raise AssertionError(method)
+            a=CodexAdapter("r","p",str(p),rpc,native_project_id="native-project")
+            result=a.create("p","hello")
+            self.assertEqual(result.receipt.outcome,Outcome.ACCEPTED)
+            self.assertEqual(calls[0][1]["projectId"],"native-project")
+            self.assertEqual(attach_codex(a,cid),result.session)
+            native["projectId"]="other"
+            with self.assertRaises(PermissionError):attach_codex(a,cid)
+            with self.assertRaises(PermissionError):a.history(result.session)
+            calls.clear()
+            creation=a.create("p","hello")
+            self.assertIsNone(creation.session)
+            self.assertEqual(creation.receipt.outcome,Outcome.UNKNOWN)
+            self.assertEqual([m for m,_ in calls],["thread/start"])
 
 
 if __name__=="__main__":
