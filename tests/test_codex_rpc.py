@@ -1,7 +1,7 @@
 import sys
 import tempfile
 import unittest
-from multi_harness.codex_rpc import StdioRpc, EventGap
+from multi_harness.codex_rpc import StdioRpc, EventCursor, EventGap
 from multi_harness.adapter import RpcRejected
 
 SERVER = r'''
@@ -12,6 +12,14 @@ for line in sys.stdin:
     v=json.loads(line)
     if v.get("method")=="initialize":
         emit({"id":v["id"],"result":{}})
+    elif v.get("method")=="burst":
+        for text in v["params"]["texts"]:
+            sys.stdout.buffer.write(('{"method":"'+text+'"}\n').encode("utf-8"))
+        emit({"id":v["id"],"result":{"done":True}})
+    elif v.get("method")=="oversize":
+        emit({"id":v["id"],"result":{}})
+        sys.stdout.buffer.write(b"x"*129)
+        sys.stdout.buffer.flush()
     elif v.get("method")=="thread/read":
         emit({"method":"test/event","params":{}})
         emit({"id":v["id"],"result":{"thread":{"id":"test"}}})
@@ -29,6 +37,48 @@ for line in sys.stdin:
 
 
 class RpcTests(unittest.TestCase):
+    def test_cursor_rejected_across_connections_with_same_sequence(self):
+        with StdioRpc([sys.executable,"-u","-c",SERVER], ".") as first:
+            start = first.event_cursor
+            first("thread/read", {})
+            cursor, records = first.events_since(start)
+            self.assertEqual(cursor, EventCursor(first.epoch, 1))
+            self.assertEqual(records[0][0], 1)
+        with StdioRpc([sys.executable,"-u","-c",SERVER], ".") as second:
+            second("thread/read", {})
+            self.assertEqual(second.events_since(1), (1, ()))
+            with self.assertRaises(EventGap):
+                second.events_since(cursor)
+
+    def test_byte_budget_and_oversized_event_preserve_responses(self):
+        text = "中" * 8
+        size = len(('{"method":"' + text + '"}\n').encode("utf-8"))
+        with StdioRpc([sys.executable,"-u","-c",SERVER], ".",
+                      event_byte_capacity=2*size) as rpc:
+            rpc("burst", {"texts": [text, text]})
+            self.assertEqual(len(rpc.events), 2)
+            rpc("burst", {"texts": [text]})
+            with self.assertRaises(EventGap):
+                rpc.events_since(0)
+            self.assertEqual([n for n, _ in rpc.events_since(1)[1]], [2, 3])
+            cursor = rpc.event_cursor
+            self.assertTrue(rpc("burst", {"texts": ["中"*100]})["done"])
+            self.assertEqual(rpc.events, ())
+            with self.assertRaises(EventGap):
+                rpc.events_since(cursor)
+            rpc("thread/read", {})
+            with self.assertRaises(EventGap):
+                rpc.events_since(cursor)
+
+    def test_oversized_frame_fails_without_waiting_for_newline(self):
+        with StdioRpc([sys.executable,"-u","-c",SERVER], ".",
+                      max_frame_bytes=128, timeout=2) as rpc:
+            rpc("oversize", {})
+            with self.assertRaisesRegex(EventGap, "oversized"):
+                rpc.events_since(0, wait=1)
+            with self.assertRaises(RuntimeError):
+                rpc("thread/read", {})
+
     def test_request_and_explicit_rejection(self):
         with tempfile.TemporaryDirectory() as d:
             with StdioRpc([sys.executable,"-u","-c",SERVER],d) as rpc:
