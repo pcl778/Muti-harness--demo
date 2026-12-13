@@ -125,8 +125,11 @@ class CodexAdapter(ScopedAdapter):
     harness = "codex"
 
     def __init__(self, runner: str, project: str, cwd: str,
-                 rpc: Callable[[str, dict], dict]):
+                 rpc: Callable[[str, dict], dict], *, native_project_id: Optional[str] = None):
         super().__init__(runner, project)
+        if native_project_id is not None and (not isinstance(native_project_id, str) or not native_project_id):
+            raise ValueError("native project ID must be a nonempty string")
+        self.native_project_id = native_project_id
         self.cwd, self.rpc = cwd, rpc
         self._verified_extensions = set()
 
@@ -134,9 +137,14 @@ class CodexAdapter(ScopedAdapter):
         self._check_create(project, prompt)
         rid = _request_id(request_id)
         try:
-            result = self.rpc("thread/start", {"cwd": self.cwd,
-                "sandbox": "read-only", "approvalPolicy": "never", "ephemeral": False})
-            ref = self.register(result["thread"]["id"])
+            params = {"cwd": self.cwd, "sandbox": "read-only",
+                      "approvalPolicy": "never", "ephemeral": False}
+            if self.native_project_id is not None:
+                params["projectId"] = self.native_project_id
+            thread = self.rpc("thread/start", params)["thread"]
+            if self.native_project_id is not None and thread.get("projectId") != self.native_project_id:
+                raise RuntimeError("native project association unknown")
+            ref = self.register(thread["id"])
         except RpcRejected:
             return Creation(None, Receipt(rid, Outcome.REJECTED))
         except Exception as exc:
@@ -158,6 +166,8 @@ class CodexAdapter(ScopedAdapter):
                                          "includeTurns": turns})["thread"]
         if result["id"] != session.native_id:
             raise RuntimeError("native session identity mismatch")
+        if self.native_project_id is not None and result.get("projectId") != self.native_project_id:
+            raise PermissionError("native project mismatch")
         return result
 
     def history(self, session: SessionRef) -> Tuple[Message, ...]:
