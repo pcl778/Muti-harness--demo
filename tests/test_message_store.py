@@ -40,8 +40,10 @@ class StoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.send(body="changed")
         with self.assertRaises(PermissionError):
             self.store.enqueue(self.d,self.b,m.message_id,"ready")
-        with self.assertRaises(PermissionError):
-            self.store.enqueue(self.c,self.c,m.message_id,"ready")
+        other=self.store.enqueue(self.c,self.c,m.message_id,"independent")
+        self.assertEqual(other.project,"other")
+        self.assertEqual(self.store.get(self.a,m.message_id).body,"ready")
+        self.assertEqual(self.store.get(self.c,m.message_id).body,"independent")
 
     def test_two_connections_claim_once(self):
         self.send()
@@ -95,7 +97,7 @@ class StoreTests(unittest.TestCase):
         self.assertIsNone(self.store.claim(self.b))
         with self.assertRaises(ValueError):
             self.store.reconcile(self.b,c.message_id,c.claim_id,delivered=False,evidence="")
-        self.store.reconcile(self.b,c.message_id,c.claim_id,delivered=False,evidence="verified native non-delivery")
+        self.store.reconcile(self.b,c.message_id,c.claim_id,delivered=False,evidence="verified native non-delivery",prior_sender_fenced=True)
         new=self.store.claim(self.b)
         self.assertNotEqual(new.claim_id,c.claim_id)
         with self.assertRaises(PermissionError):
@@ -117,8 +119,40 @@ class StoreTests(unittest.TestCase):
         self.store.mark_unknown(self.b,c.message_id,c.claim_id)
         self.store.reconcile(self.b,c.message_id,c.claim_id,delivered=True,evidence="native receipt verified")
         with MessageStore(self.path) as reopened:
-            states=[r[0] for r in reopened.db.execute("SELECT state FROM transitions WHERE message_id=? ORDER BY seq",("m1",))]
+            states=[r[0] for r in reopened.db.execute("SELECT state FROM transitions WHERE project=? AND message_id=? ORDER BY seq",("project","m1",))]
             self.assertEqual(states,["pending","claimed","unknown","acknowledged"])
+
+    def test_recovery_recovers_claim_after_restart_and_scope_isolation(self):
+        self.send();c=self.store.claim(self.b)
+        self.store.enqueue(self.c,self.c,c.message_id,"independent")
+        other=self.store.claim(self.c)
+        self.store.mark_unknown(self.b,c.message_id,c.claim_id)
+        self.assertEqual(self.store.get(self.c,c.message_id).state,"claimed")
+        with MessageStore(self.path) as reopened:
+            recovered=reopened.recover_unknown("project")
+            self.assertEqual(len(recovered),1)
+            self.assertEqual(recovered[0].claim_id,c.claim_id)
+            self.assertEqual(reopened.recover_unknown("other"),())
+            with self.assertRaises(RuntimeError):
+                reopened.reconcile(self.b,c.message_id,c.claim_id,delivered=False,evidence="non-delivery")
+            with self.assertRaises(RuntimeError):
+                reopened.fence_before_delivery(self.b,c.message_id,c.claim_id)
+            self.assertEqual(reopened.fence_before_delivery(self.c,other.message_id,other.claim_id),other)
+
+    def test_polling_expired_claim_never_redelivers(self):
+        self.send();c=self.store.claim(self.b)
+        self.store.db.execute("UPDATE messages SET deadline_ns=0 WHERE project=? AND message_id=?",("project",c.message_id))
+        self.assertIsNone(self.store.claim(self.b))
+        self.assertEqual(self.store.get(self.a,c.message_id).state,"unknown")
+
+    def test_unversioned_old_database_fails_closed(self):
+        import sqlite3
+        path=Path(self.tmp.name)/"legacy.sqlite"
+        con=sqlite3.connect(str(path))
+        con.execute("CREATE TABLE messages(id TEXT)")
+        con.close()
+        with self.assertRaisesRegex(RuntimeError,"explicit migration"):
+            MessageStore(path)
 
 
 if __name__=="__main__":
