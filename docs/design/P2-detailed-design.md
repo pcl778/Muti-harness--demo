@@ -37,7 +37,7 @@ Adapter 是确定性的 native protocol translation，不是第二套 Harness �
 
 统一 request_id 为 32 位小写 hex，预先生成。Antigravity FileBridge 使用该 ID 作为 native bridge 文件名；原子写入 hash 意图后仅首次发布，重复相同请求只读已有 receipt，不重发，内容冲突拒绝。崩溃发生在 intent 与 publish 之间时保持未知，等待核对；不能宣称 exactly-once。Codex App Server JSON-RPC id 为连接局部；上层 request_id 与 threadId/turnId 映射应记录，未获 turnId 时须冻结并核对，不假定原生支持幂等键。
 
-Codex：常驻 reader 负责响应、通知和服务器请求分发；不自动批准；有界事件缓存与游标，溢出/断开明确 gap；重连后 thread/read 核对，旧连接游标不可复用。现阶段事件缓存只按条数限制，字节限额、连接 epoch、重连退避及自动恢复未完整实现。
+Codex：常驻 reader 与独立有界 writer 负责响应、通知和服务器请求分发；不自动批准；事件缓存同时限制条数及字节，帧大小和写队列有界；强类型 EventCursor 包含 connection epoch，拒绝旧连接游标；溢出、断开与协议错误明确 gap；重连后 thread/read 核对。当前传输实现仅 POSIX（Mac V1），自动重连退避、持久游标和跨进程请求账本仍未实现；最新非阻塞实现的全量回归已通过，完整新版本独立复审待完成。
 
 Antigravity：增量读取 JSONL 完整行，游标包含会话、设备/inode、字节偏移、前缀锚点；半行不前进，文件轮换/截断或锚点变化明确 gap。单记录超出读取边界时显式报告，不能跳过。完整历史兼容接口仍有内存上限，长会话使用分页。DONE 的 PLANNER_RESPONSE 仅能证明记录完成，不能一概等同整个 Agent turn 完成；须验证 hooks/metadata 与原生 turn 关联。
 
@@ -46,11 +46,11 @@ Antigravity：增量读取 JSONL 完整行，游标包含会话、设备/inode�
 | 子任务 | 验收条件 | 当前状态 |
 | --- | --- | --- |
 | P2-03 设计审查 | 原生双 Harness 独立反馈、风险排序、详细设计文档 | 初步完成，需针对新代码复审 |
-| P2-04 事件传输 | 空闲消费、事件溢出显式 gap、无自动审批、超时后需核对 | 已实现；Codex 两轮实机事件及模拟回归通过；字节界限和跨连接 epoch 待实现 |
+| P2-04 事件传输 | 空闲消费、事件溢出显式 gap、无自动审批、超时后需核对 | 已实现条数/字节/帧边界、强类型 epoch 游标和独立写入；早期版本实机两轮通过，最新版本 43 项全量回归通过；持续压力及独立复审待验 |
 | P2-05 请求/增量读取 | 稳定 ID、迟到回执、冲突拒绝、长日志及半行/轮换 | 已通过迟到回执、冲突、分页/半行/轮换测试；Antigravity 真机请求关联通过 |
 | P2-06 真实双端 Adapter | 真实 create/send/history、同会话续发、可追溯回执、明确原生状态 | Codex 完整两轮通过；Antigravity 创建、真实回复与回执核对通过，终止状态及续发待验 |
-| P2-07 受控写入/接管 | 同会话并发拒绝、unknown 冻结、接管停止投递、显式 release | 进程内 SessionGuard 与五项模拟测试完成；跨进程持久锁及原生客户端实机接管待验 |
-| P2-08 扩展与故障验收 | 第三模拟 Adapter 无须改核心；权限、未知能力、断连、重复、缺口测试 | 待实现 |
+| P2-07 受控写入/接管 | 同会话并发拒绝、unknown 冻结、接管停止投递、显式 release | 进程内 SessionGuard、原生 scope 校验及 Codex 实机受控发送/接管管理/释放/重连已验证；跨进程持久锁及原生 UI 人工接管待验 |
+| P2-08 扩展与故障验收 | 第三模拟 Adapter 无须改核心；权限、未知能力、断连、重复、缺口测试 | 第三模拟 Adapter、真实 Codex model_config 扩展及预算门禁通过；完整故障矩阵待冻结与验收 |
 | P2-09 独立复审与收口 | 全部强制 A01–A03 验收、回归、证据归档，才合并 main | 未通过 |
 
 建议测试规模：每种真实 Adapter 3 个隔离会话、每会话至少两轮（来自 Codex 设计建议，尚非已批准数值阈值）；先最小双端实验，按结果冻结正式规模。安全及正确性场景均要求全部通过，不以成功率掩盖错投或越权。原生客户端人工接管必须有真实证据，不以模拟代替。
@@ -58,3 +58,7 @@ Antigravity：增量读取 JSONL 完整行，游标包含会话、设备/inode�
 ## 6. 下一动作与停止条件
 
 P2-05 回归通过，P2-06 部分通过。优先验证 Antigravity Stop Hook 真机触发及 request/turn 关联，再做受控续发、接管与 P2-08。已增加仅记录最小元数据的 Stop Hook 原型；官方资料：https://antigravity.google/docs/hooks/。仅合成 payload 和子进程调用已验证，未启用全局或项目 Hook。模型/服务不可用、原生能力无法验证、权限越界或数据安全风险才是阻塞；局部失败优先在原目标、预算内调整。严禁修改现有 WebCodex/WP 项目和现有原生工作会话，不通过 GUI 模拟完成通信。仅开发分支，不降低冻结的 V1 验收契约。
+
+## 7. 自举协作检查点
+
+开发约定见 [AGENTS.md](../../AGENTS.md)。本轮 Codex 在独立工作副本完成事件代码，Antigravity 对其代码及 Hook 隔离方案独立审查，网页总控通过 WebCodex 中继产物及审查意见、修正局部问题并独立验证。此为实机中继协作，不是 P3 的 MCP 直接消息总线。已准备专用 Antigravity Hook 测试目录、候选终止证据关联器及 scope 验证；未绑定到原生 App 专用项目，因此不宣称 Stop Hook 已真机通过。最新检查点见 [P2-04 自举协作报告](../research/P2-04-self-bootstrap-results.md)。
