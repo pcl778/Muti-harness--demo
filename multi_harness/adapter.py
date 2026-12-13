@@ -52,8 +52,8 @@ class RpcRejected(RuntimeError):
 
 
 class Adapter(Protocol):
-    def create(self, project: str, prompt: str, *, title: str = "") -> Creation: ...
-    def send(self, session: SessionRef, prompt: str) -> Receipt: ...
+    def create(self, project: str, prompt: str, *, title: str = "", request_id: Optional[str] = None) -> Creation: ...
+    def send(self, session: SessionRef, prompt: str, *, request_id: Optional[str] = None) -> Receipt: ...
     def history(self, session: SessionRef) -> Tuple[Message, ...]: ...
     def status(self, session: SessionRef) -> str: ...
     def capabilities(self) -> Mapping[str, str]: ...
@@ -100,8 +100,16 @@ def _prompt(text: str) -> None:
         raise ValueError("prompt length must be 1..10000 characters")
 
 
-def _receipt(call: Callable[[], Any], extract: Callable[[Any], Optional[str]]) -> Receipt:
-    rid = uuid.uuid4().hex
+def _request_id(value: Optional[str] = None) -> str:
+    if value is None:
+        return uuid.uuid4().hex
+    if not isinstance(value, str) or len(value) != 32 or any(c not in "0123456789abcdef" for c in value):
+        raise ValueError("request ID must be 32 lowercase hex characters")
+    return value
+
+
+def _receipt(call: Callable[[], Any], extract: Callable[[Any], Optional[str]], request_id: Optional[str] = None) -> Receipt:
+    rid = _request_id(request_id)
     try:
         value = call()
         turn_id = extract(value)
@@ -121,9 +129,9 @@ class CodexAdapter(ScopedAdapter):
         super().__init__(runner, project)
         self.cwd, self.rpc = cwd, rpc
 
-    def create(self, project: str, prompt: str, *, title: str = "") -> Creation:
+    def create(self, project: str, prompt: str, *, title: str = "", request_id: Optional[str] = None) -> Creation:
         self._check_create(project, prompt)
-        rid = uuid.uuid4().hex
+        rid = _request_id(request_id)
         try:
             result = self.rpc("thread/start", {"cwd": self.cwd,
                 "sandbox": "read-only", "approvalPolicy": "never", "ephemeral": False})
@@ -133,15 +141,15 @@ class CodexAdapter(ScopedAdapter):
         except Exception as exc:
             return Creation(None, Receipt(rid, Outcome.UNKNOWN, reason=type(exc).__name__))
         # Native thread creation and first turn are separate operations.
-        return Creation(ref, self.send(ref, prompt))
+        return Creation(ref, self.send(ref, prompt, request_id=rid))
 
-    def send(self, session: SessionRef, prompt: str) -> Receipt:
+    def send(self, session: SessionRef, prompt: str, *, request_id: Optional[str] = None) -> Receipt:
         self._check(session)
         _prompt(prompt)
         return _receipt(
             lambda: self.rpc("turn/start", {"threadId": session.native_id,
                 "input": [{"type": "text", "text": prompt}]}),
-            lambda v: v["turn"]["id"])
+            lambda v: v["turn"]["id"], request_id)
 
     def _thread(self, session: SessionRef, turns: bool) -> dict:
         self._check(session)
