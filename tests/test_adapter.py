@@ -4,7 +4,7 @@ import tempfile
 import unittest
 import uuid
 from multi_harness.adapter import CodexAdapter, Outcome, RpcRejected, SessionRef, Unsupported
-from multi_harness.antigravity import AntigravityAdapter, FileBridge
+from multi_harness.antigravity import AntigravityAdapter, FileBridge, TranscriptGap
 
 
 class AdapterTests(unittest.TestCase):
@@ -102,6 +102,88 @@ class AdapterTests(unittest.TestCase):
             c=a.create("p","hello")
             self.assertIsNone(c.session)
             self.assertEqual(c.receipt.outcome,Outcome.UNKNOWN)
+
+    def test_bridge_late_receipt_reconciles_same_id_without_republication(self):
+        with tempfile.TemporaryDirectory() as root:
+            p=Path(root)
+            for sub in ("inbox","processing","results"):
+                (p/sub).mkdir()
+            rid=uuid.uuid4().hex
+            request={"op":"create","prompt":"hello","request_id":rid}
+            b=FileBridge(p, timeout=0.01)
+            with self.assertRaises(TimeoutError):
+                b(request)
+            req=p/"inbox"/(rid+".json")
+            self.assertTrue(req.exists())
+            req.rename(p/"processing"/req.name)
+            self.assertIsNone(b.reconcile(rid))
+            payload={"response":{"newConversation":{"conversationId":self.cid}}}
+            (p/"results"/req.name).write_text(json.dumps({"status":"completed","exit_code":0,"result":payload}))
+            self.assertEqual(FileBridge(p, timeout=1)(request),payload)
+            self.assertFalse(req.exists())
+            with self.assertRaises(ValueError):
+                b({**request,"prompt":"different"})
+
+    def test_nested_create_receipt_and_send_id(self):
+        with tempfile.TemporaryDirectory() as root:
+            def bridge(req):
+                self.calls.append(req)
+                return {"response":{"newConversation":{"conversationId":self.cid}}}
+            a=AntigravityAdapter("r","p",Path(root),bridge)
+            rid=uuid.uuid4().hex
+            c=a.create("p","hello",request_id=rid)
+            self.assertEqual(c.session.native_id,self.cid)
+            self.assertEqual(c.receipt.request_id,rid)
+            self.assertEqual(self.calls[0]["request_id"],rid)
+            rid2=uuid.uuid4().hex
+            self.assertEqual(a.send(c.session,"second",request_id=rid2).request_id,rid2)
+            self.assertEqual(self.calls[-1]["request_id"],rid2)
+
+    def test_incremental_pages_partial_line_and_rotation(self):
+        with tempfile.TemporaryDirectory() as root:
+            p=Path(root)/self.cid/".system_generated/logs"
+            p.mkdir(parents=True)
+            f=p/"transcript.jsonl"
+            row1=json.dumps({"type":"USER_INPUT","content":"one"})
+            row2=json.dumps({"type":"PLANNER_RESPONSE","content":"two"})
+            f.write_text(row1+"\n"+row2[:15])
+            a=AntigravityAdapter("r","p",Path(root),lambda _: {})
+            s=a.register(self.cid)
+            cur,batch=a.read_page(s)
+            self.assertEqual([m.text for m in batch],["one"])
+            cur2,batch=a.read_page(s,cur)
+            self.assertEqual(cur2,cur)
+            self.assertEqual(batch,())
+            with f.open("a") as out:
+                out.write(row2[15:]+"\n")
+            cur,batch=a.read_page(s,cur)
+            self.assertEqual([m.text for m in batch],["two"])
+            f.rename(p/"old.jsonl")
+            f.write_text(row1+"\n")
+            with self.assertRaises(TranscriptGap):
+                a.read_page(s,cur)
+
+    def test_paged_read_can_reach_beyond_old_eight_mib_limit(self):
+        with tempfile.TemporaryDirectory() as root:
+            p=Path(root)/self.cid/".system_generated/logs"
+            p.mkdir(parents=True)
+            f=p/"transcript.jsonl"
+            filler=(json.dumps({"type":"ignored","content":"x"*8192})+"\n")
+            with f.open("w") as out:
+                for _ in range(1100):
+                    out.write(filler)
+                out.write(json.dumps({"type":"PLANNER_RESPONSE","content":"end"})+"\n")
+            a=AntigravityAdapter("r","p",Path(root),lambda _: {})
+            s=a.register(self.cid)
+            cur=None
+            observed=[]
+            for _ in range(32):
+                next_cur,batch=a.read_page(s,cur)
+                observed.extend(m.text for m in batch)
+                if next_cur==cur:break
+                cur=next_cur
+            self.assertEqual(observed,["end"])
+            self.assertGreater(cur.offset,8*1024*1024)
 
 
 if __name__ == "__main__":
