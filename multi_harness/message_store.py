@@ -42,20 +42,21 @@ CREATE TABLE IF NOT EXISTS workers (
 );
 CREATE TABLE IF NOT EXISTS messages (
  seq INTEGER PRIMARY KEY AUTOINCREMENT,
- message_id TEXT UNIQUE NOT NULL,
+ message_id TEXT NOT NULL,
  project TEXT NOT NULL,
  sender TEXT NOT NULL, recipient TEXT NOT NULL,
  body TEXT NOT NULL, digest TEXT NOT NULL,
  state TEXT NOT NULL CHECK(state IN ('pending','claimed','acknowledged','unknown')),
  claim_id TEXT, deadline_ns INTEGER,
+ UNIQUE(project,message_id),
  FOREIGN KEY(project,sender) REFERENCES workers(project,worker),
  FOREIGN KEY(project,recipient) REFERENCES workers(project,worker)
 );
 CREATE INDEX IF NOT EXISTS delivery_queue ON messages(project,recipient,seq);
 CREATE TABLE IF NOT EXISTS transitions (
- seq INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT NOT NULL,
+ seq INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, message_id TEXT NOT NULL,
  state TEXT NOT NULL, reason TEXT NOT NULL, at_ns INTEGER NOT NULL,
- FOREIGN KEY(message_id) REFERENCES messages(message_id)
+ FOREIGN KEY(project,message_id) REFERENCES messages(project,message_id)
 );
 """
 
@@ -68,7 +69,20 @@ class MessageStore:
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
-        self.db.executescript(SCHEMA)
+        # Versioned isolated prototype. Do not silently reinterpret old DBs.
+        try:
+            with self._tx():
+                version = self.db.execute("PRAGMA user_version").fetchone()[0]
+                present = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'").fetchone()
+                if version not in (0, 2) or (version == 0 and present):
+                    raise RuntimeError("incompatible prototype database; explicit migration required")
+                for statement in SCHEMA.split(";"):
+                    if statement.strip():
+                        self.db.execute(statement)
+                self.db.execute("PRAGMA user_version=2")
+        except BaseException:
+            self.db.close()
+            raise
 
     def close(self):
         self.db.close()
@@ -106,13 +120,13 @@ class MessageStore:
                                (p.project,p.worker)).fetchone():
             raise PermissionError("unregistered principal")
 
-    def _read(self, mid):
-        row=self.db.execute("SELECT seq,message_id,project,sender,recipient,body,state,claim_id,deadline_ns FROM messages WHERE message_id=?", (mid,)).fetchone()
+    def _read(self, project, mid):
+        row=self.db.execute("SELECT seq,message_id,project,sender,recipient,body,state,claim_id,deadline_ns FROM messages WHERE project=? AND message_id=?", (project,mid)).fetchone()
         return Message(**dict(row)) if row else None
 
-    def _log(self, mid, state, reason):
-        self.db.execute("INSERT INTO transitions(message_id,state,reason,at_ns) VALUES (?,?,?,?)",
-                        (mid,state,reason,time.time_ns()))
+    def _log(self, project, mid, state, reason):
+        self.db.execute("INSERT INTO transitions(project,message_id,state,reason,at_ns) VALUES (?,?,?,?,?)",
+                        (project,mid,state,reason,time.time_ns()))
 
     def enqueue(self, sender: Principal, recipient: Principal, message_id: str, body: str):
         self._id(message_id)
@@ -125,17 +139,17 @@ class MessageStore:
                                          ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
         with self._tx():
             self._require(sender); self._require(recipient)
-            prev=self.db.execute("SELECT project,sender,digest FROM messages WHERE message_id=?",(message_id,)).fetchone()
+            prev=self.db.execute("SELECT project,sender,digest FROM messages WHERE project=? AND message_id=?",(sender.project,message_id)).fetchone()
             if prev:
                 if prev["project"]!=sender.project or prev["sender"]!=sender.worker:
                     raise PermissionError("message identity is outside sender scope")
                 if prev["digest"]!=digest:
                     raise ValueError("message ID already bound to different envelope")
-                return self._read(message_id)
+                return self._read(sender.project,message_id)
             self.db.execute("INSERT INTO messages(message_id,project,sender,recipient,body,digest,state) VALUES (?,?,?,?,?,?,'pending')",
                             (message_id,sender.project,sender.worker,recipient.worker,body,digest))
-            self._log(message_id,"pending","enqueue")
-            return self._read(message_id)
+            self._log(sender.project,message_id,"pending","enqueue")
+            return self._read(sender.project,message_id)
 
     def claim(self, recipient: Principal, lease_seconds: int = 60):
         if type(lease_seconds) is not int or not 1<=lease_seconds<=3600:
@@ -143,19 +157,26 @@ class MessageStore:
         with self._tx():
             self._require(recipient)
             # Strict per-recipient FIFO: an unresolved predecessor blocks new claims.
-            row=self.db.execute("SELECT message_id,state FROM messages WHERE project=? AND recipient=? AND state!='acknowledged' ORDER BY seq LIMIT 1",
+            row=self.db.execute("SELECT message_id,state,deadline_ns FROM messages WHERE project=? AND recipient=? AND state!='acknowledged' ORDER BY seq LIMIT 1",
                                 (recipient.project,recipient.worker)).fetchone()
-            if row is None or row["state"]!="pending":
+            if row is None:
+                return None
+            if row["state"]=="claimed" and row["deadline_ns"]<=time.time_ns():
+                mid=row["message_id"]
+                self.db.execute("UPDATE messages SET state='unknown',deadline_ns=NULL WHERE project=? AND message_id=?",(recipient.project,mid))
+                self._log(recipient.project,mid,"unknown","claim expired during polling")
+                return None
+            if row["state"]!="pending":
                 return None
             mid=row["message_id"]; cid=uuid.uuid4().hex
-            self.db.execute("UPDATE messages SET state='claimed',claim_id=?,deadline_ns=? WHERE message_id=? AND state='pending'",
-                            (cid,time.time_ns()+lease_seconds*10**9,mid))
-            self._log(mid,"claimed","claim")
-            return self._read(mid)
+            self.db.execute("UPDATE messages SET state='claimed',claim_id=?,deadline_ns=? WHERE project=? AND message_id=? AND state='pending'",
+                            (cid,time.time_ns()+lease_seconds*10**9,recipient.project,mid))
+            self._log(recipient.project,mid,"claimed","claim")
+            return self._read(recipient.project,mid)
 
     def _owned_claim(self, recipient, mid, cid):
         self._require(recipient)
-        m=self._read(mid)
+        m=self._read(recipient.project,mid)
         if not m or (m.project,m.recipient)!=(recipient.project,recipient.worker):
             raise PermissionError("message outside recipient scope")
         if m.claim_id!=cid or not cid:
@@ -170,9 +191,9 @@ class MessageStore:
             if m.state!="claimed":raise RuntimeError("explicit reconciliation required")
             if m.deadline_ns is None or m.deadline_ns<=time.time_ns():
                 raise RuntimeError("claim expired; reconcile first")
-            self.db.execute("UPDATE messages SET state='acknowledged',deadline_ns=NULL WHERE message_id=?",(message_id,))
-            self._log(message_id,"acknowledged","delivery receipt")
-            return self._read(message_id)
+            self.db.execute("UPDATE messages SET state='acknowledged',deadline_ns=NULL WHERE project=? AND message_id=?",(recipient.project,message_id))
+            self._log(recipient.project,message_id,"acknowledged","delivery receipt")
+            return self._read(recipient.project,message_id)
 
     def expire_claims(self, project: str, *, now_ns: Optional[int]=None):
         """Trusted recovery operation. Expiry means unknown, never pending."""
@@ -182,8 +203,8 @@ class MessageStore:
                                  (project,now)).fetchall()
             for row in rows:
                 mid=row["message_id"]
-                self.db.execute("UPDATE messages SET state='unknown',deadline_ns=NULL WHERE message_id=?",(mid,))
-                self._log(mid,"unknown","claim expired")
+                self.db.execute("UPDATE messages SET state='unknown',deadline_ns=NULL WHERE project=? AND message_id=?",(project,mid))
+                self._log(project,mid,"unknown","claim expired")
             return len(rows)
 
     def mark_unknown(self, recipient: Principal, message_id: str, claim_id: str):
@@ -191,12 +212,12 @@ class MessageStore:
             m=self._owned_claim(recipient,message_id,claim_id)
             if m.state=="unknown":return m
             if m.state!="claimed":raise RuntimeError("not an active claim")
-            self.db.execute("UPDATE messages SET state='unknown',deadline_ns=NULL WHERE message_id=?",(message_id,))
-            self._log(message_id,"unknown","delivery ambiguous")
-            return self._read(message_id)
+            self.db.execute("UPDATE messages SET state='unknown',deadline_ns=NULL WHERE project=? AND message_id=?",(recipient.project,message_id))
+            self._log(recipient.project,message_id,"unknown","delivery ambiguous")
+            return self._read(recipient.project,message_id)
 
     def reconcile(self, recipient: Principal, message_id: str, claim_id: str, *,
-                  delivered: bool, evidence: str):
+                  delivered: bool, evidence: str, prior_sender_fenced: bool=False):
         """Trusted reconciliation only; evidence must be verified by caller.
 
         A false result means authoritative non-delivery, not mere absence of
@@ -204,20 +225,40 @@ class MessageStore:
         """
         if type(delivered) is not bool or not isinstance(evidence,str) or not 1<=len(evidence)<=1024:
             raise ValueError("explicit verified evidence required")
+        if not delivered and prior_sender_fenced is not True:
+            raise RuntimeError("authoritative non-delivery and prior sender fencing required")
         with self._tx():
             m=self._owned_claim(recipient,message_id,claim_id)
             if m.state!="unknown":raise RuntimeError("message is not unknown")
             state="acknowledged" if delivered else "pending"
             if delivered:
-                self.db.execute("UPDATE messages SET state=?,deadline_ns=NULL WHERE message_id=?",(state,message_id))
+                self.db.execute("UPDATE messages SET state=?,deadline_ns=NULL WHERE project=? AND message_id=?",(state,recipient.project,message_id))
             else:
-                self.db.execute("UPDATE messages SET state=?,claim_id=NULL,deadline_ns=NULL WHERE message_id=?",(state,message_id))
-            self._log(message_id,state,"reconciliation:"+evidence)
-            return self._read(message_id)
+                self.db.execute("UPDATE messages SET state=?,claim_id=NULL,deadline_ns=NULL WHERE project=? AND message_id=?",(state,recipient.project,message_id))
+            self._log(recipient.project,message_id,state,"reconciliation:"+evidence)
+            return self._read(recipient.project,message_id)
+
+    def recover_unknown(self, project: str):
+        """Trusted recovery only; recover durable fences after process loss."""
+        self._id(project)
+        with self._tx():
+            rows=self.db.execute("SELECT message_id FROM messages WHERE project=? AND state='unknown' ORDER BY seq",(project,)).fetchall()
+            return tuple(self._read(project,row["message_id"]) for row in rows)
+
+    def fence_before_delivery(self, recipient: Principal, message_id: str, claim_id: str):
+        """Local preflight; native delivery must also bind a stable request ID.
+
+        The check does not make the external side effect atomic with SQLite.
+        """
+        with self._tx():
+            m=self._owned_claim(recipient,message_id,claim_id)
+            if m.state!="claimed" or m.deadline_ns is None or m.deadline_ns<=time.time_ns():
+                raise RuntimeError("claim is no longer eligible for delivery")
+            return m
 
     def get(self, principal: Principal, message_id: str):
         self._require(principal)
-        m=self._read(message_id)
+        m=self._read(principal.project,message_id)
         if not m or m.project!=principal.project or principal.worker not in (m.sender,m.recipient):
             raise PermissionError("message outside principal scope")
         return m
