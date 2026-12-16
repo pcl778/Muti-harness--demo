@@ -135,6 +135,32 @@ class SessionGuard:
             self._active = None
             self._state = SessionState.HUMAN if self._takeover else SessionState.IDLE
 
+    def observe_ag_stop(self, evidence) -> None:
+        """Trusted correlated native Stop evidence for a harness without turn IDs.
+
+        The source is the validated Stop/transcript/receipt correlation, not a
+        synthetic native turn ID. Same-user filesystem integrity is a separate
+        trust assumption; never expose this method as an agent tool.
+        """
+        from .ag_completion import CorrelatedStop
+        with self._lock:
+            if (not isinstance(evidence, CorrelatedStop)
+                    or self.session.harness != "antigravity"
+                    or evidence.session != self.session
+                    or evidence.request_id != self._active
+                    or evidence.status not in ("completed", "failed", "interrupted")
+                    or not evidence.event_id):
+                raise RuntimeError("Stop evidence does not match active Antigravity request")
+            record = self._records[evidence.request_id]
+            receipt = record.receipt
+            if (receipt is None or receipt.outcome != Outcome.ACCEPTED
+                    or receipt.native_turn_id is not None
+                    or record.digest != evidence.input_sha256):
+                raise RuntimeError("Stop correlation or native receipt mismatch")
+            record.terminal = evidence.status
+            self._active = None
+            self._state = SessionState.HUMAN if self._takeover else SessionState.IDLE
+
     def request_takeover(self) -> SessionState:
         """Block all new automatic sends; no assumption of native cancellation."""
         with self._lock:

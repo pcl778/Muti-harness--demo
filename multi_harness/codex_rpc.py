@@ -288,6 +288,9 @@ class StdioRpc:
                     error = value["error"]
                     if not isinstance(error, dict) or "result" in value:
                         raise RuntimeError("malformed native RPC error")
+                    if (method == "thread/resume" and error.get("message") ==
+                            f"thread {params.get('threadId')} already has an active writer"):
+                        raise RuntimeError("thread/resume blocked: another native writer is active")
                     if error.get("code") in (-32601, -32602):
                         raise RpcRejected("method or parameters rejected")
                     raise RuntimeError("native outcome requires reconciliation")

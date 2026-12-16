@@ -1,0 +1,2 @@
+# P3 compatibility experiment; transitive lock captured separately after validation.
+mcp==1.29.1

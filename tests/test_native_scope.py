@@ -53,7 +53,7 @@ class NativeScopeTests(unittest.TestCase):
     def test_codex_project_binding_and_mismatch(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d);cid=str(uuid.uuid4());calls=[]
-            native={"id":cid,"cwd":str(p),"ephemeral":False,"projectId":"native-project"}
+            native={"id":cid,"cwd":str(p),"ephemeral":False,"projectId":"native-project","turns":[]}
             def rpc(method,params):
                 calls.append((method,params))
                 if method=="thread/start" or method=="thread/read":
@@ -73,6 +73,33 @@ class NativeScopeTests(unittest.TestCase):
             self.assertIsNone(creation.session)
             self.assertEqual(creation.receipt.outcome,Outcome.UNKNOWN)
             self.assertEqual([m for m,_ in calls],["thread/start"])
+
+
+class InitialNativeProjectTests(unittest.TestCase):
+    def test_first_turn_allows_only_verified_empty_unpersisted_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp);cid=str(uuid.uuid4());calls=[]
+            start={"id":cid,"cwd":str(p),"ephemeral":False,"projectId":"native-project"}
+            empty={**start,"projectId":None,"turns":[]}
+            def rpc(method,params):
+                calls.append(method)
+                if method=="thread/start":return {"thread":start}
+                if method=="thread/read":return {"thread":empty}
+                if method=="turn/start":return {"turn":{"id":"t"}}
+                raise AssertionError(method)
+            a=CodexAdapter("r","p",str(p),rpc,native_project_id="native-project")
+            self.assertEqual(a.create("p","hello").receipt.outcome,Outcome.ACCEPTED)
+            self.assertEqual(calls,["thread/start","thread/read","turn/start"])
+            # Ordinary operations still require the persisted project identity.
+            with self.assertRaises(PermissionError):
+                a.send(a.register(cid),"later")
+            for patch in ({"projectId":"other"},{"cwd":"/other"},{"ephemeral":True},
+                          {"turns":[{"id":"old"}]},{"id":str(uuid.uuid4())}):
+                calls.clear()
+                empty.clear();empty.update({**start,"projectId":None,"turns":[],**patch})
+                result=a.create("p","hello")
+                self.assertEqual(result.receipt.outcome,Outcome.UNKNOWN)
+                self.assertEqual(calls,["thread/start","thread/read"])
 
 
 if __name__=="__main__":

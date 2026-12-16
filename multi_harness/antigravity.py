@@ -7,7 +7,7 @@ import json
 import os
 from pathlib import Path
 import time
-from typing import Callable, Tuple
+from typing import Any, Callable, Mapping, Optional, Tuple
 import uuid
 
 from .adapter import (Creation, Message, Outcome, Receipt, RpcRejected,
@@ -25,6 +25,30 @@ class TranscriptCursor:
     inode: int
     offset: int
     anchor: str
+
+
+@dataclass(frozen=True)
+class ToolCallObservation:
+    step_index: str
+    status: str
+    name: str
+    args: Mapping[str, Any]
+    created_at: Optional[str] = None
+
+
+def _decode_tool_args(raw: Any) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    decoded = {}
+    for k, v in raw.items():
+        if isinstance(v, str):
+            try:
+                decoded[k] = json.loads(v)
+                continue
+            except ValueError:
+                pass
+        decoded[k] = v
+    return decoded
 
 
 def _anchor(f, offset: int) -> str:
@@ -64,6 +88,38 @@ class FileBridge:
         if data.get("status") != "completed" or data.get("exit_code") != 0:
             raise RuntimeError("native outcome not confirmed")
         return data["result"]
+
+    def inspect_request(self, request_id: str) -> dict:
+        """Read-only bridge lifecycle inspection without mutating or replaying."""
+        rid = _request_id(request_id)
+        intent = self._intent_dir() / (rid + ".json")
+        if intent.is_symlink():
+            raise RuntimeError("invalid intent path")
+        if not intent.is_file():
+            return {"request_id": rid, "state": "unknown_request", "exit_code": None, "error": None}
+        name = rid + ".json"
+        result = self.root / "results" / name
+        if result.is_symlink():
+            raise RuntimeError("invalid result path")
+        if result.is_file():
+            data = json.loads(result.read_text(encoding="utf-8"))
+            return {
+                "request_id": rid,
+                "state": str(data.get("status") or "unknown"),
+                "exit_code": data.get("exit_code"),
+                "error": data.get("error"),
+            }
+        proc = self.root / "processing" / name
+        if proc.is_symlink():
+            raise RuntimeError("invalid processing path")
+        if proc.is_file():
+            return {"request_id": rid, "state": "in_flight_processing", "exit_code": None, "error": None}
+        inbox = self.root / "inbox" / name
+        if inbox.is_symlink():
+            raise RuntimeError("invalid inbox path")
+        if inbox.is_file():
+            return {"request_id": rid, "state": "in_flight_inbox", "exit_code": None, "error": None}
+        return {"request_id": rid, "state": "intent_only", "exit_code": None, "error": None}
 
     def __call__(self, request: dict) -> dict:
         # Preserve the control-plane request ID as the actual Sidecar filename.
@@ -157,11 +213,8 @@ class AntigravityAdapter(ScopedAdapter):
             raise PermissionError("transcript outside scoped root")
         return path
 
-    def read_page(self, session: SessionRef, cursor=None, max_bytes: int = 1024 * 1024):
-        """Read complete JSONL records, with an identity/offset/anchor fence.
-
-        Cursor persistence belongs to P3. Never silently restart on rotation.
-        """
+    def read_observations(self, session: SessionRef, cursor=None, max_bytes: int = 1024 * 1024):
+        """Read complete JSONL records and tool calls with an identity/offset/anchor fence."""
         if not 1024 <= max_bytes <= 8 * 1024 * 1024:
             raise ValueError("invalid page bound")
         path = self._transcript(session)
@@ -176,6 +229,7 @@ class AntigravityAdapter(ScopedAdapter):
                     raise TranscriptGap("transcript truncated or changed")
             f.seek(offset)
             messages = []
+            tool_calls = []
             pos = offset
             while pos-offset < max_bytes:
                 remaining = max_bytes - (pos-offset)
@@ -191,18 +245,39 @@ class AntigravityAdapter(ScopedAdapter):
                     break
                 if line.strip():
                     row = json.loads(line)
-                    role = {"USER_INPUT": "user", "PLANNER_RESPONSE": "assistant"}.get(row.get("type"))
+                    row_type = row.get("type")
+                    step = str(row.get("step_index", pos))
+                    status = str(row.get("status", "unknown"))
+                    role = {"USER_INPUT": "user", "PLANNER_RESPONSE": "assistant"}.get(row_type)
                     content = row.get("content")
                     if role and isinstance(content, str):
-                        messages.append(Message(role, content,
-                            str(row.get("step_index", pos)), str(row.get("status", "unknown"))))
+                        messages.append(Message(role, content, step, status))
+                    if row_type == "PLANNER_RESPONSE" and isinstance(row.get("tool_calls"), list):
+                        created = row.get("created_at") if isinstance(row.get("created_at"), str) else None
+                        for tc in row["tool_calls"]:
+                            if isinstance(tc, dict) and isinstance(tc.get("name"), str) and tc["name"]:
+                                tool_calls.append(ToolCallObservation(
+                                    step_index=step,
+                                    status=status,
+                                    name=tc["name"],
+                                    args=_decode_tool_args(tc.get("args")),
+                                    created_at=created,
+                                ))
                 pos += len(line)
             anchor = _anchor(f, pos)
             now = os.fstat(f.fileno())
             current = path.stat()
             if now.st_size < pos or (current.st_dev, current.st_ino) != (st.st_dev, st.st_ino):
                 raise TranscriptGap("transcript changed during read")
-            return TranscriptCursor(session, st.st_dev, st.st_ino, pos, anchor), tuple(messages)
+            return TranscriptCursor(session, st.st_dev, st.st_ino, pos, anchor), tuple(messages), tuple(tool_calls)
+
+    def read_page(self, session: SessionRef, cursor=None, max_bytes: int = 1024 * 1024):
+        """Read complete JSONL records, with an identity/offset/anchor fence.
+
+        Cursor persistence belongs to P3. Never silently restart on rotation.
+        """
+        next_cursor, messages, _ = self.read_observations(session, cursor, max_bytes)
+        return next_cursor, messages
 
     def history(self, session: SessionRef) -> Tuple[Message, ...]:
         # Compatibility helper with explicit memory bound; long sessions use read_page().
@@ -217,6 +292,25 @@ class AntigravityAdapter(ScopedAdapter):
             if cursor.offset > 8 * 1024 * 1024:
                 raise RuntimeError("history exceeds compatibility bound; use read_page")
         raise RuntimeError("history page bound reached; use read_page")
+
+    def capabilities(self) -> Mapping[str, str]:
+        base = dict(super().capabilities())
+        base.update(
+            {
+                "permission_adaptation": "verified",
+                "native_sandbox_read_only": "unsupported",
+                "pre_tool_hook_supplemental": "candidate",
+                "builtin_tool_full_isolation": "unsupported",
+            }
+        )
+        return base
+
+    def inspect_native_permissions(self, session: SessionRef, **kwargs: Any):
+        """Read-only ADR-009 permission profile inspection for a bound Antigravity session."""
+        from .permission_boundary import build_antigravity_permission_profile
+
+        self._check(session)
+        return build_antigravity_permission_profile(self, session, **kwargs)
 
     def status(self, session: SessionRef) -> str:
         self._check(session)

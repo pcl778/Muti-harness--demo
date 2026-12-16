@@ -1,0 +1,11 @@
+# Local private conversation archives and runtime state
+.local/
+__pycache__/
+*.py[cod]
+.venv/
+
+.DS_Store
+
+.agents/hooks.json
+
+.agents/mcp_config.json

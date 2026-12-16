@@ -1,21 +1,25 @@
-# Multi-Harness 工程协作约定
+# Multi-Harness 协作约定
 
-本文件适用于此仓库内的 Agent 工作，不授予额外操作权限。以 docs/V1_ENGINEERING_CONTRACT.md、ADR-001–008 和 docs/IMPLEMENTATION_PLAN.md 为准。
+> FROZEN · 2026-12-16 已停止开发。下文为历史约定，不再派发或续跑。见[封版状态](PROJECT_STATUS.md)。
 
-## 开发方式：使用系统建设系统
+适用仓内 Agent，不授予额外权限。规范以[V1 契约](docs/V1_ENGINEERING_CONTRACT.md)、ADR-001–009（[ADR-009](docs/decisions/ADR-009-managed-permission-boundary.md)）和[实施路线](docs/IMPLEMENTATION_PLAN.md)为准。
 
-当前网页端 ChatGPT 担任总控，通过 WebCodex 与原生 Harness 分配、收取、协调和验收任务。现阶段可通过中继或共享文件交接，必须标明实际通信路径；未经验证不宣称已实现 P3 直接通信。V1 逐步将已验证的确定性操作迁移到本地控制平面；V2 才考虑本地智能 Supervisor。不得把未来能力当作当前前置条件。
+## 读取路径
 
-每个任务必须具有目标、护栏、完成定义、验收、明确写入范围及预算。编码者与独立审查者分开；同一工作副本只分配一个写入者，其他成员只读或使用隔离工作树。优先复用现有组件，不重复造轮子。普通局部调整可自行完成并记录；改变全局目标、强制架构约束、权限、预算或验收须审批。
+1. 常驻：新会话默认只读 `AGENTS.md`，不通读历史文档。
+2. 接任务：读[执行队列顶部](docs/EXECUTION_QUEUE.md)、[P5 账本](docs/research/P5-evidence-ledger.md)的阶段状态及角色卡（[总任务书](docs/design/P5-A11-A14-execution.md)、[AG 卡](docs/design/P5-WORK-AG-LEAD.md)、[Codex 卡](docs/design/P5-WORK-CODEX-SUPPORT.md)）。
+3. 按需：历史设计与原检查点按需查（[P2 设计](docs/design/P2-detailed-design.md)、[P2-03 结果](docs/research/P2-03-continuous-engineering-results.md)）；涉权限、预算、验收或架构护栏必查契约与相关 ADR（至少 ADR-009）。
 
-先读当前阶段的详细设计及最近检查点，再执行任务。每次原生副作用前保存请求身份；超时先核对，禁止盲目重放；退出时写明结果、证据、未解决问题及下一项可执行任务。不要把工具返回、模型自述或单元测试通过等同整个阶段完成。
+## 协作与红线
 
-## P2 开发边界
+- 单写者与审查：同工作副本单写者（余者只读或用 worktree）；编码与审查分开，作者不自审同产物。
+- 任务与审批：任务须明确目标、护栏、完成定义、验收标准、写入范围与预算；局部调整可自做记录，变更目标、架构、权限、预算或验收须先审批。
+- 权限边界：按契约 1.1 与 ADR-009 强制受管资源与准入、保留原生工具/沙箱；硬限制未知或平台不支持必停并如实报告，禁以提示词或审计代强制，禁扩权。
+- 工作区与合并：仅用专用开发工作副本、测试会话与分支，不改无关项目、全局 Hooks、认证或非授权目录；未授权不合并 `main` 或推送，未过门禁不宣告完成。
+- 隐私禁入仓：私有会话 ID、个人绝对路径、原始日志、凭据禁写公开仓库。
+- 防盲重放：原生操作前存请求身份；疑似失败或超时先核对真实状态再定重试，禁盲重放。
+- 真实证据：原生会话、通信与人工接管按实记录并留原生证据，禁以自述、工具返回、单测、GUI 自动化、改日志、模拟回执或文件桥接替代；退出写明结果、证据、未决项与下一步。
 
-- 仅在专用工作副本、测试会话和开发分支操作。不得修改既有 WebCodex、其他项目、全局 Hooks、认证或非授权工作目录。
-- 真实原生会话和人工接管必须有证据；不通过 GUI 自动化、修改原生日志或模拟回执来伪造通信。
-- Python 标准库为当前基线。测试命令：python3 -m unittest discover -s tests -v。
-- 关注请求身份、原生 scope、终止证据、事件缺口、unknown 后冻结、受控写入和接管。原生平台不支持的能力如实报告。
-- 不合并 main 直至对应的 A01–A03 门禁通过；不要把未完成 P2 的 P3 正式集成提前宣告完成。
+## 测试
 
-检查点：docs/research/P2-03-continuous-engineering-results.md 与后续报告；详情 docs/design/P2-detailed-design.md。以最新有版本绑定的真实证据为准。私有会话 ID、绝对个人路径、原始日志和凭据不得写入公开仓库。
+- 现有开发环境：`.local/mcp-venv/bin/python -m unittest discover -s tests -v`（干净环境依赖、测试与复现按 A14 执行）。

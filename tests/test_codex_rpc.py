@@ -34,6 +34,8 @@ for line in sys.stdin:
     elif v.get("method")=="thread/read":
         emit({"method":"test/event","params":{}})
         emit({"id":v["id"],"result":{"thread":{"id":"test"}}})
+    elif v.get("method")=="thread/resume":
+        emit({"id":v["id"],"error":{"code":-32000,"message":"thread private already has an active writer"}})
     elif v.get("method")=="events":
         emit({"id":v["id"],"result":{}})
         for i in range(5): emit({"method":"event","params":{"n":i}})
@@ -100,6 +102,14 @@ class RpcTests(unittest.TestCase):
                 with self.assertRaises(RpcRejected):
                     rpc("reject",{})
                 self.assertEqual(rpc("thread/read",{})["thread"]["id"],"test")
+
+    def test_active_writer_blocks_resume(self):
+        with StdioRpc([sys.executable,"-u","-c",SERVER],".") as rpc:
+            with self.assertRaisesRegex(RuntimeError,"another native writer") as error:
+                rpc("thread/resume",{"threadId":"private"})
+            self.assertNotIn("private",str(error.exception))
+            with self.assertRaisesRegex(RuntimeError,"transport unavailable"):
+                rpc("thread/read",{})
 
     def test_timeout_requires_reconciliation(self):
         with tempfile.TemporaryDirectory() as d:

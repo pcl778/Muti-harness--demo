@@ -185,6 +185,56 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(observed,["end"])
             self.assertGreater(cur.offset,8*1024*1024)
 
+    def test_read_observations_decodes_mcp_tool_calls_and_inspect_request(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path=Path(root)
+            p=root_path/self.cid/".system_generated/logs"
+            p.mkdir(parents=True)
+            f=p/"transcript.jsonl"
+            rid=uuid.uuid4().hex
+            row1=json.dumps({
+                "step_index":1,"type":"PLANNER_RESPONSE","status":"DONE",
+                "created_at":"2026-12-14T06:00:00Z",
+                "tool_calls":[{"name":"mcp_mh_p3_mailbox_get_message",
+                               "args":{"message_id":json.dumps("m1"),
+                                       "delivery_token":json.dumps(rid)}}],
+            })
+            row2=json.dumps({
+                "step_index":2,"type":"PLANNER_RESPONSE","status":"DONE",
+                "content":"final answer",
+                "tool_calls":[{"name":"mcp_mh_p3_mailbox_send_message",
+                               "args":{"recipient":json.dumps("codex"),
+                                       "message_id":json.dumps("m2"),
+                                       "body":json.dumps("reply"),
+                                       "delivery_token":json.dumps(rid)}}],
+            })
+            f.write_text(row1+"\n"+row2+"\n")
+            a=AntigravityAdapter("r","p",root_path,lambda _: {})
+            s=a.register(self.cid)
+            cur,msgs,tools=a.read_observations(s)
+            self.assertEqual([m.text for m in msgs],["final answer"])
+            self.assertEqual(len(tools),2)
+            self.assertEqual(tools[0].name,"mcp_mh_p3_mailbox_get_message")
+            self.assertEqual(tools[0].args,{"message_id":"m1","delivery_token":rid})
+            self.assertEqual(tools[1].args["recipient"],"codex")
+
+            bridge_dir=root_path/"bridge"
+            for part in ("inbox","processing","results"):
+                (bridge_dir/part).mkdir(parents=True)
+            b=FileBridge(bridge_dir,timeout=0.5)
+            self.assertEqual(b.inspect_request(rid)["state"],"unknown_request")
+            (bridge_dir/"client_intents").mkdir(mode=0o700,exist_ok=True)
+            (bridge_dir/"client_intents"/(rid+".json")).write_text(json.dumps({"sha256":"0"*64}))
+            self.assertEqual(b.inspect_request(rid)["state"],"intent_only")
+            (bridge_dir/"inbox"/(rid+".json")).write_text("{}")
+            self.assertEqual(b.inspect_request(rid)["state"],"in_flight_inbox")
+            (bridge_dir/"inbox"/(rid+".json")).unlink()
+            (bridge_dir/"processing"/(rid+".json")).write_text("{}")
+            self.assertEqual(b.inspect_request(rid)["state"],"in_flight_processing")
+            (bridge_dir/"processing"/(rid+".json")).unlink()
+            (bridge_dir/"results"/(rid+".json")).write_text(json.dumps({"status":"completed","exit_code":0,"result":{}}))
+            self.assertEqual(b.inspect_request(rid)["state"],"completed")
+
 
 if __name__ == "__main__":
     unittest.main()

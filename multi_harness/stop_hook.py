@@ -13,7 +13,7 @@ from pathlib import Path
 import sys
 import time
 import uuid
-from typing import Optional
+from typing import Optional, Tuple
 
 
 def observation(payload: dict, workspace: Path) -> Optional[dict]:
@@ -24,7 +24,17 @@ def observation(payload: dict, workspace: Path) -> Optional[dict]:
     if not isinstance(paths, list) or not paths or not all(isinstance(p,str) for p in paths):
         return None
     expected = workspace.resolve(strict=True)
-    if not any(Path(p).is_absolute() and Path(p).resolve() == expected for p in paths):
+    matched = False
+    for p in paths:
+        if not Path(p).is_absolute():
+            continue
+        try:
+            if Path(p).resolve() == expected:
+                matched = True
+                break
+        except OSError:
+            continue
+    if not matched:
         return None
     try:
         cid = str(uuid.UUID(payload["conversationId"]))
@@ -32,8 +42,12 @@ def observation(payload: dict, workspace: Path) -> Optional[dict]:
         return None
     # Reject subagent Stop records when root identity is available.
     root = payload.get("rootConversationId")
-    if root and root != cid:
-        return None
+    if root is not None and root != "":
+        try:
+            if str(uuid.UUID(root)) != cid:
+                return None
+        except (TypeError, ValueError, AttributeError):
+            return None
     idle = payload.get("fullyIdle")
     reason = payload.get("terminationReason")
     execution = payload.get("executionNum")
@@ -67,6 +81,39 @@ def persist(event: dict, directory: Path) -> None:
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp,dest)
+
+
+def load_events(directory: Path) -> Tuple[dict, ...]:
+    """Read persisted Stop observations safely; never follow symlinks."""
+    if directory.is_symlink():
+        raise ValueError("invalid event directory")
+    if not directory.exists():
+        return ()
+    if not directory.is_dir():
+        raise ValueError("invalid event directory")
+    events = []
+    for entry in directory.iterdir():
+        if entry.is_symlink() or not entry.is_file() or entry.suffix != ".json":
+            continue
+        stem = entry.stem
+        try:
+            if str(uuid.UUID(hex=stem)).replace("-", "") != stem:
+                continue
+        except ValueError:
+            continue
+        try:
+            data = json.loads(entry.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(data, dict) or data.get("event_id") != stem:
+            continue
+        if not isinstance(data.get("session_id"), str) or type(data.get("fully_idle")) is not bool:
+            continue
+        if not isinstance(data.get("termination_reason"), str) or type(data.get("observed_ns")) is not int:
+            continue
+        events.append(data)
+    events.sort(key=lambda e: (e["observed_ns"], e["event_id"]))
+    return tuple(events)
 
 
 def main() -> int:

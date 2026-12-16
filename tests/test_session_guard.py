@@ -90,5 +90,40 @@ class SessionGuardTests(unittest.TestCase):
         self.assertEqual(self.guard.state,SessionState.TAKEOVER_PENDING)
 
 
+class AgStopGuardTests(unittest.TestCase):
+    def test_correlated_stop_without_fabricated_turn_id(self):
+        import hashlib
+        from multi_harness.adapter import Message
+        from multi_harness.ag_completion import PendingTurn, managed_prompt, correlated_stop
+        from dataclasses import replace
+        class AgAdapter(FakeAdapter):
+            def send(self, session, prompt, *, request_id=None):
+                self.calls.append((session,prompt,request_id))
+                return Receipt(request_id,Outcome.ACCEPTED)
+        session=SessionRef("antigravity","r","p",str(uuid.uuid4()))
+        guard=SessionGuard(AgAdapter(),session)
+        guard.activate(native_idle=True,history_reconciled=True)
+        rid=uuid.uuid4().hex
+        prompt=managed_prompt("hello",rid)
+        receipt=guard.submit(rid,prompt)
+        self.assertIsNone(receipt.native_turn_id)
+        self.assertEqual(guard.request_takeover(),SessionState.TAKEOVER_PENDING)
+        pending=PendingTurn(session,rid,prompt,100,frozenset())
+        rows=(Message("user",prompt,"u","DONE"),Message("assistant","world","a","DONE"))
+        event={"event_id":"stop","session_id":session.native_id,"observed_ns":101,
+               "input_sha256":hashlib.sha256(prompt.encode()).hexdigest(),
+               "fully_idle":True,"continuation_active":False,"termination_reason":"NO_TOOL_CALL"}
+        evidence=correlated_stop(pending,rows,(event,),owned=True,scope_verified=True,receipt_confirmed=True)
+        self.assertIsNotNone(evidence)
+        with self.assertRaises(RuntimeError):
+            guard.observe_ag_stop(replace(evidence,input_sha256="wrong"))
+        guard.observe_ag_stop(evidence)
+        self.assertEqual(guard.state,SessionState.HUMAN)
+        with self.assertRaises(RuntimeError):
+            guard.observe_ag_stop(evidence)
+        guard.activate(native_idle=True,history_reconciled=True)
+        self.assertEqual(guard.state,SessionState.IDLE)
+
+
 if __name__=="__main__":
     unittest.main()

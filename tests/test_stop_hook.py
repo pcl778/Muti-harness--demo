@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 import uuid
-from multi_harness.stop_hook import observation,persist
+from multi_harness.stop_hook import load_events, observation, persist
 
 
 class StopHookTests(unittest.TestCase):
@@ -40,6 +40,30 @@ class StopHookTests(unittest.TestCase):
             self.assertFalse(e["fully_idle"])
             self.assertNotIn("completed",e)
             self.assertIsNone(observation({**raw,"fullyIdle":"true"},p))
+
+    def test_load_events_and_root_id_validation(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)
+            ev_dir=p/"events"
+            self.assertEqual(load_events(ev_dir),())
+            cid=str(uuid.uuid4())
+            self.assertIsNone(observation({"hookEventName":"Stop","workspacePaths":[d],
+                "conversationId":cid,"rootConversationId":"not-a-uuid","fullyIdle":True,
+                "executionNum":0,"terminationReason":"NO_TOOL_CALL"},p))
+            e1=observation({"hookEventName":"Stop","workspacePaths":[d],
+                "conversationId":cid,"rootConversationId":cid,"fullyIdle":True,
+                "executionNum":0,"terminationReason":"NO_TOOL_CALL"},p)
+            self.assertIsNotNone(e1)
+            persist(e1,ev_dir)
+            (ev_dir/"not-uuid.json").write_text("{}")
+            (ev_dir/(uuid.uuid4().hex+".tmp")).write_text("{}")
+            loaded=load_events(ev_dir)
+            self.assertEqual(len(loaded),1)
+            self.assertEqual(loaded[0]["event_id"],e1["event_id"])
+            link=p/"link_events"
+            link.symlink_to(ev_dir)
+            with self.assertRaises(ValueError):
+                load_events(link)
 
 
 if __name__=="__main__":

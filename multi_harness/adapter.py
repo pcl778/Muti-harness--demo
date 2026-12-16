@@ -151,7 +151,24 @@ class CodexAdapter(ScopedAdapter):
             return Creation(None, Receipt(rid, Outcome.UNKNOWN, reason=type(exc).__name__))
         # Native thread creation and first turn are separate operations.
         try:
-            return Creation(ref, self.send(ref, prompt, request_id=rid))
+            if self.native_project_id is None:
+                return Creation(ref, self.send(ref, prompt, request_id=rid))
+            # In the verified native protocol, thread/start reports projectId
+            # immediately, while thread/read may report null until the first
+            # turn is persisted. This exception applies ONLY to the newly
+            # created, empty, non-ephemeral thread; never to attach/send.
+            empty = self.rpc("thread/read", {"threadId": ref.native_id,
+                                            "includeTurns": True})["thread"]
+            if (thread.get("cwd") != self.cwd or thread.get("ephemeral") is not False
+                    or empty.get("id") != ref.native_id or empty.get("cwd") != self.cwd
+                    or empty.get("ephemeral") is not False
+                    or empty.get("projectId") not in (None, self.native_project_id)
+                    or empty.get("turns") != []):
+                raise PermissionError("fresh native thread scope or emptiness not established")
+            receipt = _receipt(lambda: self.rpc("turn/start", {
+                "threadId": ref.native_id, "input": [{"type": "text", "text": prompt}]}),
+                lambda value: value["turn"]["id"], rid)
+            return Creation(ref, receipt)
         except Exception as exc:
             return Creation(ref, Receipt(rid, Outcome.UNKNOWN, reason=type(exc).__name__))
 
